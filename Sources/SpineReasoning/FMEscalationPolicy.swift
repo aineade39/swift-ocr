@@ -43,6 +43,17 @@ public struct FMEscalationPolicy: Sendable, Equatable {
         marginalScoreRange.contains(qualityScore)
     }
 
+    /// `true` when a spine met the FM escalation gate: OCR quality-gated,
+    /// non-empty text, and either a marginal score or ambiguous roles.
+    public func isEligibleForEscalation(
+        qualityScore: Double,
+        rolesAmbiguous: Bool,
+        passedQualityGate: Bool,
+        hasText: Bool
+    ) -> Bool {
+        passedQualityGate && hasText && (isHardCase(qualityScore: qualityScore) || rolesAmbiguous)
+    }
+
     /// How many spines out of `spineCount` (total OCR-quality-gated
     /// spines in the capture, not just hard cases) may be escalated to FM.
     /// `0` when `spineCount <= 0` (nothing to escalate).

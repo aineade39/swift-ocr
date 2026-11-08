@@ -177,4 +177,43 @@ final class SpineIdentificationEngineTests: XCTestCase {
             "the advisory gate must not block detection: a sharp-but-dark frame with real spine content must still produce spines"
         )
     }
+
+    /// Cancels the `Task` hosting `run` while detection/OCR may be in flight;
+    /// `run` must surface `CancellationError` and must not deliver further
+    /// progress after cancellation is observed.
+    func testRunThrowsCancellationErrorWhenTaskCancelled() async throws {
+        let catalog = try BookCatalog.inMemory()
+        let engine = try makeEngine(barcodeReader: FakeBarcodeReader(results: []))
+        let frame = makeSolidCGImage(width: 200, height: 300)
+
+        let progressLock = NSLock()
+        var cancelled = false
+        var progressAfterCancel = false
+
+        let task = Task {
+            try await engine.run(on: frame, catalog: catalog) { _ in
+                progressLock.lock()
+                defer { progressLock.unlock() }
+                if cancelled {
+                    progressAfterCancel = true
+                }
+            }
+        }
+
+        try await Task.sleep(for: .milliseconds(1))
+        cancelled = true
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
+        }
+
+        progressLock.lock()
+        defer { progressLock.unlock() }
+        XCTAssertFalse(progressAfterCancel, "no progress callback after cancellation")
+    }
 }

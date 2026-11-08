@@ -20,6 +20,27 @@ final class DenseShelfDetectionTests: XCTestCase {
 
     private let options = DetectionOptions(confidenceThreshold: 0.15, iouThreshold: 0.45, maxDetections: 500)
 
+    // MARK: - Early progress before planning
+
+    func testFirstProgressEventCarriesFullFrameDetectionsBeforePlanning() throws {
+        let imgW = 300, imgH = 220
+        let image = makeSolidCGImage(width: imgW, height: imgH)
+        let dets = [det(60, 110, 40, 200), det(120, 110, 40, 200), det(180, 110, 40, 200), det(240, 110, 40, 200)]
+        var progressEvents: [DenseShelfDetectProgress] = []
+        _ = try denseShelfDetect(
+            image: image,
+            predict: { _ in self.inferenceResult(dets) },
+            options: options,
+            denseOptions: DenseShelfDetectionOptions(denseThreshold: 4),
+            progress: { progressEvents.append($0) }
+        )
+        guard case .firstPass(let earlyDets, let earlyRects) = progressEvents.first else {
+            return XCTFail("expected firstPass as first progress event")
+        }
+        XCTAssertFalse(earlyDets.isEmpty)
+        XCTAssertTrue(earlyRects.isEmpty, "early firstPass should have empty planned areas")
+    }
+
     // MARK: - Below threshold: single predict call, no jigsaw
 
     func testBelowDenseThresholdSkipsJigsawAndCallsPredictOnce() throws {

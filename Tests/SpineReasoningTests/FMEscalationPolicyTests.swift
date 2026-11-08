@@ -72,4 +72,88 @@ final class FMEscalationPolicyTests: XCTestCase {
         let scores: [(id: Int, qualityScore: Double)] = []
         XCTAssertTrue(policy.selectForEscalation(scores: scores).isEmpty)
     }
+
+    // MARK: - isEligibleForEscalation
+
+    func testIsEligibleForEscalationHonorsHardCaseBandEdges() {
+        let policy = FMEscalationPolicy.default
+        let base = (rolesAmbiguous: false, passedQualityGate: true, hasText: true)
+
+        XCTAssertTrue(policy.isEligibleForEscalation(
+            qualityScore: 0.35, rolesAmbiguous: base.rolesAmbiguous,
+            passedQualityGate: base.passedQualityGate, hasText: base.hasText))
+        XCTAssertTrue(policy.isEligibleForEscalation(
+            qualityScore: 0.65, rolesAmbiguous: base.rolesAmbiguous,
+            passedQualityGate: base.passedQualityGate, hasText: base.hasText))
+        XCTAssertFalse(policy.isEligibleForEscalation(
+            qualityScore: 0.34, rolesAmbiguous: base.rolesAmbiguous,
+            passedQualityGate: base.passedQualityGate, hasText: base.hasText))
+        XCTAssertFalse(policy.isEligibleForEscalation(
+            qualityScore: 0.66, rolesAmbiguous: base.rolesAmbiguous,
+            passedQualityGate: base.passedQualityGate, hasText: base.hasText))
+    }
+
+    func testIsEligibleForEscalationWhenRolesAmbiguousEvenOutsideTheBand() {
+        let policy = FMEscalationPolicy.default
+        let base = (passedQualityGate: true, hasText: true)
+
+        XCTAssertTrue(policy.isEligibleForEscalation(
+            qualityScore: 0.9, rolesAmbiguous: true,
+            passedQualityGate: base.passedQualityGate, hasText: base.hasText),
+            "clearly-good reads are eligible when roles are ambiguous")
+        XCTAssertTrue(policy.isEligibleForEscalation(
+            qualityScore: 0.1, rolesAmbiguous: true,
+            passedQualityGate: base.passedQualityGate, hasText: base.hasText),
+            "clearly-bad reads are eligible when roles are ambiguous")
+    }
+
+    func testIsEligibleForEscalationIsFalseWhenQualityGateNotPassed() {
+        let policy = FMEscalationPolicy.default
+
+        XCTAssertFalse(policy.isEligibleForEscalation(
+            qualityScore: 0.5, rolesAmbiguous: false,
+            passedQualityGate: false, hasText: true))
+        XCTAssertFalse(policy.isEligibleForEscalation(
+            qualityScore: 0.5, rolesAmbiguous: true,
+            passedQualityGate: false, hasText: true))
+    }
+
+    func testIsEligibleForEscalationIsFalseWhenTextIsEmpty() {
+        let policy = FMEscalationPolicy.default
+
+        XCTAssertFalse(policy.isEligibleForEscalation(
+            qualityScore: 0.5, rolesAmbiguous: false,
+            passedQualityGate: true, hasText: false))
+        XCTAssertFalse(policy.isEligibleForEscalation(
+            qualityScore: 0.5, rolesAmbiguous: true,
+            passedQualityGate: true, hasText: false))
+    }
+
+    func testIsEligibleForEscalationIsIndependentOfEscalationBudget() {
+        // Budget caps how many spines FM actually runs on, not which spines
+        // met the gate — the trace must record every eligible spine.
+        let policy = FMEscalationPolicy(
+            marginalScoreRange: 0.35...0.65,
+            maxEscalationFraction: 0.01,
+            minEscalations: 1
+        )
+        let gatedSpineCount = 10
+        let eligibleScores: [Double] = [0.35, 0.4, 0.5, 0.65, 0.36]
+
+        let budget = policy.escalationBudget(forSpineCount: gatedSpineCount)
+        XCTAssertEqual(budget, 1)
+        XCTAssertLessThan(budget, eligibleScores.count)
+
+        for score in eligibleScores {
+            XCTAssertTrue(
+                policy.isEligibleForEscalation(
+                    qualityScore: score,
+                    rolesAmbiguous: false,
+                    passedQualityGate: true,
+                    hasText: true
+                ),
+                "score \(score) must stay eligible when budget (\(budget)) < eligible count (\(eligibleScores.count))"
+            )
+        }
+    }
 }

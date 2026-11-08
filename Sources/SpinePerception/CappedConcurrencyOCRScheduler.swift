@@ -61,6 +61,7 @@ public struct CappedConcurrencyOCRScheduler {
 
         await withTaskGroup(of: Void.self) { group in
             func launchNext() {
+                guard !Task.isCancelled else { return }
                 guard let job = iterator.next() else { return }
                 let detectionId = job.detection.id
                 group.addTask {

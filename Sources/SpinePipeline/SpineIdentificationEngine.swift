@@ -164,6 +164,24 @@ public struct SpinePipelineSpine: Identifiable, Equatable {
     }
 }
 
+/// One spine that met the FM escalation gate, for the opt-in debug
+/// trace only. Never read by the app's UI.
+public struct FMEscalationTrace {
+    public let spineId: UUID
+    public let assembledText: String
+    public let ocrQualityScore: Double
+    public let hardCase: Bool
+    public let rolesAmbiguous: Bool
+    public let escalated: Bool
+    public let fmTitle: String?
+    public let fmAuthor: String?
+    public let fmExtractFailed: Bool
+    public let fmAvailable: Bool
+    /// The same upright OBB crop OCR read (`OCRJob.crop`). Nil only if
+    /// the crop could not be recovered.
+    public let crop: CGImage?
+}
+
 /// One end-to-end `SpineIdentificationEngine.run` over a single captured
 /// frame.
 public struct SpinePipelineResult {
@@ -192,12 +210,19 @@ public struct SpinePipelineResult {
     /// `useFM` is false, or every phase but `barcodeScan`/`total` on the
     /// ISBN short-circuit path).
     public let phaseTimingsMs: [String: Double]
+    public let fmTrace: [FMEscalationTrace]
 }
 
 /// A Foundation Model's cleaned title/author for one escalated spine (§G).
 private struct FMOverride {
     let title: String
     let author: String
+}
+
+private struct FMEscalationOutcome {
+    let overrides: [UUID: FMOverride]
+    let attempted: Set<UUID>
+    let available: Bool
 }
 
 public final class SpineIdentificationEngine {
@@ -221,6 +246,7 @@ public final class SpineIdentificationEngine {
     /// OCR quality score) spines to the on-device Foundation Model before
     /// matching (see `runFMEscalation`).
     public var useFM: Bool
+    public var recordFMTrace: Bool = false
     public var fmEscalationPolicy: FMEscalationPolicy
     /// §C: production `recognitionLanguages` pinned to `["en-US"]` -- a
     /// caller only overrides this for the OCR Mac vs iOS parity harness,
@@ -237,6 +263,7 @@ public final class SpineIdentificationEngine {
         acceptPolicy: AcceptPolicy = AcceptPolicy(acceptThreshold: 90, marginThreshold: 8, topN: 5),
         maxConcurrentOCR: Int = 4,
         useFM: Bool = true,
+        recordFMTrace: Bool = false,
         fmEscalationPolicy: FMEscalationPolicy = .default,
         recognitionLanguages: [String] = ["en-US"]
     ) {
@@ -249,6 +276,7 @@ public final class SpineIdentificationEngine {
         self.acceptPolicy = acceptPolicy
         self.maxConcurrentOCR = maxConcurrentOCR
         self.useFM = useFM
+        self.recordFMTrace = recordFMTrace
         self.fmEscalationPolicy = fmEscalationPolicy
         self.recognitionLanguages = recognitionLanguages
     }
@@ -287,9 +315,11 @@ public final class SpineIdentificationEngine {
             phaseTimingsMs[PipelinePhase.total.rawValue] = Self.milliseconds(from: totalStart, to: clock.now)
             return SpinePipelineResult(
                 captureSharpness: 1, captureExposure: 1, capturePassed: true, isbnBarcodes: [hit.isbn13], spines: [hit.spine],
-                detectionMetadata: .notRun, phaseTimingsMs: phaseTimingsMs
+                detectionMetadata: .notRun, phaseTimingsMs: phaseTimingsMs, fmTrace: []
             )
         }
+
+        try Task.checkCancellation()
 
         let captureScore = captureGate.score(image)
         let capturePassed = captureGate.passes(image)
@@ -311,30 +341,42 @@ public final class SpineIdentificationEngine {
         // to risk neighbor bleed or missed spines (see `denseShelfDetect`
         // / docs/BOOK_ID_IOS_PIPELINE.md §Delivery sequencing step 2).
         let detectStart = clock.now
-        var plannedAreaCount = 0
-        let denseResult = try denseShelfDetect(
-            image: image,
-            predict: { [detector, detectionOptions] img in try detector.predict(img, options: detectionOptions) },
-            options: detectionOptions,
-            denseOptions: denseShelfOptions,
-            progress: { event in
-                switch event {
-                case .firstPass(let firstDetections, let plannedAreaRects):
-                    plannedAreaCount = plannedAreaRects.count
-                    progress?(SpinePipelineProgress(
-                        phase: .detecting, completed: 1, total: 1 + plannedAreaCount,
-                        detections: firstDetections, areaRects: plannedAreaRects
-                    ))
-                case .areaCompleted(let index):
-                    progress?(SpinePipelineProgress(
-                        phase: .detecting, completed: 2 + index, total: 1 + plannedAreaCount,
-                        completedAreaIndex: index
-                    ))
+        let detectionOptions = self.detectionOptions
+        let denseShelfOptions = self.denseShelfOptions
+        let detectTask = Task.detached { [detector] in
+            try Task.checkCancellation()
+            var plannedAreaCount = 0
+            return try denseShelfDetect(
+                image: image,
+                predict: { img in try detector.predict(img, options: detectionOptions) },
+                options: detectionOptions,
+                denseOptions: denseShelfOptions,
+                progress: { event in
+                    switch event {
+                    case .firstPass(let firstDetections, let plannedAreaRects):
+                        plannedAreaCount = plannedAreaRects.count
+                        progress?(SpinePipelineProgress(
+                            phase: .detecting, completed: 1, total: 1 + plannedAreaCount,
+                            detections: firstDetections, areaRects: plannedAreaRects
+                        ))
+                    case .areaCompleted(let index):
+                        progress?(SpinePipelineProgress(
+                            phase: .detecting, completed: 2 + index, total: 1 + plannedAreaCount,
+                            completedAreaIndex: index
+                        ))
+                    }
                 }
-            }
-        )
+            )
+        }
+        let denseResult = try await withTaskCancellationHandler {
+            try await detectTask.value
+        } onCancel: {
+            detectTask.cancel()
+        }
         let detections = denseResult.detections
         phaseTimingsMs[PipelinePhase.detect.rawValue] = Self.milliseconds(from: detectStart, to: clock.now)
+
+        try Task.checkCancellation()
 
         // Build one OCR job per detection up front so the scheduler can
         // launch its visible-first (largest-area-first), capped-concurrency
@@ -345,11 +387,11 @@ public final class SpineIdentificationEngine {
             jobsByID[detection.id] = OCRJob(detection: detection, crop: crop)
         }
 
-        // First `.reading` report carries the detection geometry so the UI
-        // can outline every found spine before any OCR completes.
         progress?(SpinePipelineProgress(
-            phase: .reading, completed: 0, total: jobsByID.count, detections: detections
+            phase: .reading, completed: 0, total: jobsByID.count
         ))
+
+        try Task.checkCancellation()
 
         let ocrStart = clock.now
         let ocrResults = await runOCR(jobs: Array(jobsByID.values), catalog: matchCatalog ? catalog : nil) { completed, total, latestText, detectionID in
@@ -360,36 +402,83 @@ public final class SpineIdentificationEngine {
         }
         phaseTimingsMs[PipelinePhase.ocr.rawValue] = Self.milliseconds(from: ocrStart, to: clock.now)
 
+        try Task.checkCancellation()
+
         let fmStart = clock.now
-        let fmQueryOverrides = matchCatalog ? await runFMEscalation(ocrResults: ocrResults) : [:]
+        let fmEscalationOutcome = matchCatalog
+            ? await runFMEscalation(ocrResults: ocrResults)
+            : FMEscalationOutcome(overrides: [:], attempted: [], available: false)
+        let fmQueryOverrides = fmEscalationOutcome.overrides
         phaseTimingsMs[PipelinePhase.fmEscalation.rawValue] = Self.milliseconds(from: fmStart, to: clock.now)
+
+        let fmTrace: [FMEscalationTrace]
+        if recordFMTrace {
+            fmTrace = ocrResults.compactMap { id, ocr in
+                let hasText = !ocr.assembledText.isEmpty
+                guard fmEscalationPolicy.isEligibleForEscalation(
+                    qualityScore: ocr.qualityScore,
+                    rolesAmbiguous: ocr.roleQueries.rolesAmbiguous,
+                    passedQualityGate: ocr.passedQualityGate,
+                    hasText: hasText
+                ) else { return nil }
+                let escalated = fmEscalationOutcome.attempted.contains(id)
+                let override = fmEscalationOutcome.overrides[id]
+                return FMEscalationTrace(
+                    spineId: id,
+                    assembledText: ocr.assembledText,
+                    ocrQualityScore: ocr.qualityScore,
+                    hardCase: fmEscalationPolicy.isHardCase(qualityScore: ocr.qualityScore),
+                    rolesAmbiguous: ocr.roleQueries.rolesAmbiguous,
+                    escalated: escalated,
+                    fmTitle: override?.title,
+                    fmAuthor: override?.author,
+                    fmExtractFailed: escalated && override == nil,
+                    fmAvailable: fmEscalationOutcome.available,
+                    crop: jobsByID[id]?.crop
+                )
+            }
+        } else {
+            fmTrace = []
+        }
+
+        try Task.checkCancellation()
 
         let matchStart = clock.now
         var spines: [SpinePipelineSpine] = []
         if matchCatalog {
             let matchTotal = detections.count
             progress?(SpinePipelineProgress(phase: .matching, completed: 0, total: matchTotal))
-            for (index, detection) in detections.enumerated() {
-                await Task.yield()
-                defer { progress?(SpinePipelineProgress(phase: .matching, completed: index + 1, total: matchTotal, completedDetectionID: detection.id)) }
-                guard let ocr = ocrResults[detection.id] else { continue }
+            let acceptPolicy = acceptPolicy
+            let matchTask = Task.detached {
+                var spines: [SpinePipelineSpine] = []
+                for (index, detection) in detections.enumerated() {
+                    try Task.checkCancellation()
+                    defer { progress?(SpinePipelineProgress(phase: .matching, completed: index + 1, total: matchTotal, completedDetectionID: detection.id)) }
+                    guard let ocr = ocrResults[detection.id] else { continue }
 
-                guard ocr.passedQualityGate, !ocr.assembledText.isEmpty else {
+                    guard ocr.passedQualityGate, !ocr.assembledText.isEmpty else {
+                        spines.append(SpinePipelineSpine(
+                            id: detection.id, detection: detection, assembledText: ocr.assembledText,
+                            ocrQualityScore: ocr.qualityScore, decision: .didNotPassQualityGate, source: .ocr, matchMargin: nil
+                        ))
+                        continue
+                    }
+
+                    let fmOverride = fmQueryOverrides[detection.id]
+                    let queries = fmOverride.map { SpineRoleQueryBuilder.build(fmTitle: $0.title, fmAuthor: $0.author) } ?? ocr.roleQueries
+                    let (decision, margin) = try Self.matchDecision(for: queries, catalog: catalog, acceptPolicy: acceptPolicy)
                     spines.append(SpinePipelineSpine(
                         id: detection.id, detection: detection, assembledText: ocr.assembledText,
-                        ocrQualityScore: ocr.qualityScore, decision: .didNotPassQualityGate, source: .ocr, matchMargin: nil
+                        ocrQualityScore: ocr.qualityScore, decision: decision,
+                        source: fmOverride != nil ? .fmAssisted : .ocr, matchMargin: margin
                     ))
-                    continue
                 }
-
-                let fmOverride = fmQueryOverrides[detection.id]
-                let queries = fmOverride.map { SpineRoleQueryBuilder.build(fmTitle: $0.title, fmAuthor: $0.author) } ?? ocr.roleQueries
-                let (decision, margin) = try await matchDecisionOffMain(for: queries, catalog: catalog)
-                spines.append(SpinePipelineSpine(
-                    id: detection.id, detection: detection, assembledText: ocr.assembledText,
-                    ocrQualityScore: ocr.qualityScore, decision: decision,
-                    source: fmOverride != nil ? .fmAssisted : .ocr, matchMargin: margin
-                ))
+                return spines
+            }
+            spines = try await withTaskCancellationHandler {
+                try await matchTask.value
+            } onCancel: {
+                matchTask.cancel()
             }
         } else {
             for detection in detections {
@@ -409,6 +498,8 @@ public final class SpineIdentificationEngine {
         }
         phaseTimingsMs[PipelinePhase.match.rawValue] = Self.milliseconds(from: matchStart, to: clock.now)
 
+        try Task.checkCancellation()
+
         let barcodeOverrideStart = clock.now
         spines = applyBarcodeSpineOverrides(isbnHits: isbnHits, detections: detections, image: image, spines: spines)
         phaseTimingsMs[PipelinePhase.barcodeOverride.rawValue] = Self.milliseconds(from: barcodeOverrideStart, to: clock.now)
@@ -421,7 +512,8 @@ public final class SpineIdentificationEngine {
                 usedJigsaw: denseResult.usedJigsaw, firstPassCount: denseResult.firstPassCount,
                 plannedCropCount: denseResult.plannedCropCount, newDetectionCount: denseResult.newDetectionCount
             ),
-            phaseTimingsMs: phaseTimingsMs
+            phaseTimingsMs: phaseTimingsMs,
+            fmTrace: fmTrace
         )
     }
 
@@ -605,19 +697,29 @@ public final class SpineIdentificationEngine {
     /// own 12s timeout, but an unbounded escalation set -- even run at
     /// bounded concurrency -- would still turn into minutes of FM round
     /// trips for one capture.
-    private func runFMEscalation(ocrResults: [UUID: SpineOCRResult]) async -> [UUID: FMOverride] {
-        guard useFM else { return [:] }
-        guard #available(iOS 26.0, macOS 26.0, *) else { return [:] }
+    private func runFMEscalation(ocrResults: [UUID: SpineOCRResult]) async -> FMEscalationOutcome {
+        let unavailable = FMEscalationOutcome(overrides: [:], attempted: [], available: false)
+        guard useFM else { return unavailable }
+        guard #available(iOS 26.0, macOS 26.0, *) else { return unavailable }
         let service = SpineReasoningService()
-        guard service.isAvailable else { return [:] }
+        guard service.isAvailable else { return unavailable }
 
         let passed = ocrResults.filter { $0.value.passedQualityGate && !$0.value.assembledText.isEmpty }
-        guard !passed.isEmpty else { return [:] }
+        guard !passed.isEmpty else {
+            return FMEscalationOutcome(overrides: [:], attempted: [], available: true)
+        }
         let budget = fmEscalationPolicy.escalationBudget(forSpineCount: passed.count)
-        guard budget > 0 else { return [:] }
+        guard budget > 0 else {
+            return FMEscalationOutcome(overrides: [:], attempted: [], available: true)
+        }
 
         let escalationWorthy = passed.filter { _, ocr in
-            fmEscalationPolicy.isHardCase(qualityScore: ocr.qualityScore) || ocr.roleQueries.rolesAmbiguous
+            fmEscalationPolicy.isEligibleForEscalation(
+                qualityScore: ocr.qualityScore,
+                rolesAmbiguous: ocr.roleQueries.rolesAmbiguous,
+                passedQualityGate: ocr.passedQualityGate,
+                hasText: !ocr.assembledText.isEmpty
+            )
         }
         let escalate = Set(
             escalationWorthy
@@ -625,11 +727,14 @@ public final class SpineIdentificationEngine {
                 .prefix(budget)
                 .map(\.key)
         )
-        guard !escalate.isEmpty else { return [:] }
+        guard !escalate.isEmpty else {
+            return FMEscalationOutcome(overrides: [:], attempted: [], available: true)
+        }
 
         var pending = escalate.makeIterator()
-        return await withTaskGroup(of: (UUID, FMOverride?).self) { group in
+        let overrides = await withTaskGroup(of: (UUID, FMOverride?).self) { group in
             func addNext() {
+                guard !Task.isCancelled else { return }
                 guard let id = pending.next(), let ocr = passed[id] else { return }
                 group.addTask {
                     guard let extraction = await service.extract(from: ocr.assembledText) else { return (id, nil) }
@@ -645,6 +750,7 @@ public final class SpineIdentificationEngine {
             }
             return overrides
         }
+        return FMEscalationOutcome(overrides: overrides, attempted: escalate, available: true)
     }
 
     /// Bounds how many `SpineReasoningService.extract` calls run at once --
@@ -658,9 +764,14 @@ public final class SpineIdentificationEngine {
     /// spinner. `BookCatalog` is `@unchecked Sendable` (GRDB `DatabaseQueue`).
     private func matchDecisionOffMain(for queries: SpineRoleQueries, catalog: BookCatalog?) async throws -> (SpinePipelineDecision, Double?) {
         let policy = acceptPolicy
-        return try await Task.detached {
+        let matchDecisionTask = Task.detached {
             try Self.matchDecision(for: queries, catalog: catalog, acceptPolicy: policy)
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await matchDecisionTask.value
+        } onCancel: {
+            matchDecisionTask.cancel()
+        }
     }
 
     /// Retrieve -> field-aware rerank -> accept, via the single shared

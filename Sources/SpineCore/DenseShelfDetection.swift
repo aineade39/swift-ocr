@@ -135,6 +135,8 @@ public func denseShelfDetect(
         : nmsRotated(firstResult.detections, iouThreshold: options.iouThreshold, maxDetections: options.maxDetections)
     first = first.filter { $0.cx >= 0 && $0.cx <= Double(imgW) && $0.cy >= 0 && $0.cy <= Double(imgH) }
 
+    progress?(.firstPass(detections: first, plannedAreaRects: []))
+
     guard first.count >= denseOptions.denseThreshold, let raster = SceneRaster(cgImage: image) else {
         progress?(.firstPass(detections: first, plannedAreaRects: []))
         return DenseShelfDetectionResult(
