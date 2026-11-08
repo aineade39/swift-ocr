@@ -13,8 +13,9 @@ Build on-device SQLite catalogs for spine OCR matching. Matching logic lives in
 ## Quick start (fixture smoke — no OL download)
 
 ```bash
-# Build dev catalog from committed fixture + install into book-id-ios
-python tools/build_book_catalog.py --profile dev_smoke --fixture Tests/fixtures/ol-mini --install-ios
+# Build dev catalog from committed fixture (does not install; --install-ios
+# copies ios_en_shelf.sqlite, which this fixture path does not produce)
+python tools/build_book_catalog.py --profile dev_smoke --fixture Tests/fixtures/ol-mini
 
 # Match test (no photo/model)
 swift run -c release book-match "dune frank herbert" \
@@ -24,10 +25,13 @@ swift run -c release book-match "dune frank herbert" \
 ## Production build (full pipeline)
 
 ```bash
-# Download OL dumps → ETL → all profiles (full, ios_en, dev_smoke)
+# Download OL dumps → ETL → generic profiles (full, ios_en, dev_smoke).
+# --install-ios copies already-built ios_en_shelf.sqlite (from
+# build_ios_en_from_goodreads.py) onto book-id-ios Resources/ios_en.sqlite.
 python tools/build_book_catalog.py --all --install-ios
 
-# One profile, reuse cached intermediate
+# One profile, reuse cached intermediate (builds ios_en; --install-ios
+# still ships ios_en_shelf, not this file)
 python tools/build_book_catalog.py --profile ios_en --reuse-intermediate --install-ios
 
 # Fast subset from existing full DB (no OL re-parse)
@@ -42,6 +46,96 @@ python tools/catalog/ol_to_csv.py --languages eng --max-works 250000 -o /tmp/wor
 swift run -c release catalog-build /tmp/works.csv --db ios_en.sqlite
 ```
 
+## Manual author-page ingest (JSON folder; pipeline hook later)
+
+`tools/catalog/ingest_book_url.py` fetches a book or author-listing URL, extracts
+one raw bibliographic record per book, confirms ISBN/language via the Google
+Books API (not google.com HTML), and writes one `schema_version=1` JSON file
+under `$BOOK_SPINES_DATA/derived/book-catalog/manual_ingest`. It does **not**
+insert into SQLite.
+
+That is intentional. Search normalization (`titleNormalized` /
+`authorNormalized`), `normalize_isbn13`, OL `workKey` assignment, and
+`catalog-build` stay in the existing pipeline so these rows hit the same gates
+as Goodreads/OL books. `build_ios_en_from_goodreads.py --manual-ingest-dir`
+(default: this folder, if present) inserts them after GR enrich/gap-fill and
+before rerank: ISBN → `full.sqlite` `book_isbns` workKey when found, else
+`gapfill:`; skip if `match_field_key` already exists. JSON `en` maps to
+profile `eng`. Missing language uses the title estimator.
+
+```bash
+# Live page (needs GOOGLE_BOOKS_API_KEY / GOOGLE_API_KEY or the gcloud key)
+python tools/catalog/ingest_book_url.py https://kirabrady.com/books-2/
+
+# Offline (committed fixtures)
+python tools/catalog/ingest_book_url.py https://kirabrady.com/books-2/ \
+  --html-fixture tools/catalog/fixtures/kira_brady_books.html \
+  --page-fixture https://kirabrady.com/salmon-bay/=tools/catalog/fixtures/kira_brady_salmon_bay.html \
+  --google-books-fixture tools/catalog/fixtures/kira_brady_google_books.json \
+  --out /tmp/manual_ingest
+```
+
+Required JSON fields for the future hook: `title`, `author`. Optional:
+`isbn13`, `language` (`en`; hook maps to profile `eng`), `published_date`.
+Do not write `workKey`, `titleNormalized`, or `authorNormalized`. Filename is
+`{isbn13}.json` when an ISBN is present, else `{title_slug}__{author_slug}.json`.
+A title that resolves differently across runs can leave a stale file under the
+old slug — the folder is low-volume and meant to be inspected.
+
+Listing pages write one file per book. Same-origin “Read more” series links are
+followed once so an untitled 0.5 cover can pick up a real title (e.g. Kisses
+and Kettlebells). Empty-title future slots (`Book 2: (2026)`) are skipped.
+
+## Google.com enrichment probe (100-book sample)
+
+`tools/catalog/enrich_google_search.py` looks up a seeded random sample from
+`matched_goodreads.jsonl.gz` joined to `consolidated_signals.jsonl.gz` on
+`https://www.google.com/search` only. It extracts ISBN and genre from Google's
+knowledge/book panel — not from organic Goodreads/Wikipedia/Amazon snippets,
+and not via the Google Books API (rate-limited; this repo already hits HTTP 429
+on the anonymous quota). Existing ISBNs are hidden from the extractor (holdout).
+The tool does **not** write back into the matcher or `ios_en_shelf`.
+
+```bash
+python tools/catalog/enrich_google_search.py
+python tools/catalog/test_enrich_google_search.py
+```
+
+**Sample (seed 42, 2026-09-04):** 60,652-row population with title+author.
+Drawn 100: 83 have an ISBN (holdout), 17 missing; 89 have `book_show_api`
+genres, 11 do not; 86 have Listopia tags. Cache and `sample.json` live under
+`$BOOK_SPINES_DATA/derived/book-catalog/google_search/`.
+
+Live Chrome matches the Goodreads scrape-harness launch: persistent
+`user-data-dir` (`<out-dir>/browser_profile`), headed system Chrome, no custom
+UA. One captcha / JS wall / 429 **stops the session** — remaining books are
+not fetched (same rule as `scrape_goodreads_lists.py` on `challenged`).
+
+To reuse a signed-in Google account, copy a Chrome person-folder into that
+isolated dir (do not attach the live Chrome user-data-dir while Chrome is
+open — the profile is locked):
+
+```bash
+python tools/catalog/enrich_google_search.py --list-chrome-profiles
+python tools/catalog/enrich_google_search.py --copy-chrome-profile Default
+python tools/catalog/enrich_google_search.py
+```
+
+**Live fetch (2026-09-04):** `urllib` returns Google's JS interstitial
+(`js_required`). A fresh headless Chromium (before the harness-shaped launch)
+was redirected to `www.google.com/sorry/index` (`captcha`). The run stops; 0
+SERPs parsed. Re-run after cookies exist in `browser_profile` (or after a
+human clears the captcha in that profile).
+ISBN recovery, ISBN fill, and genre Jaccard are therefore unmeasured on live
+pages. Mapping file [`tools/catalog/google_gr_genre_map.json`](../tools/catalog/google_gr_genre_map.json)
+has `labels: {}` and `live.stopped: captcha`. Re-run after a captcha-clear
+session to fill the map. Target field is `book_show_api` genres; Listopia tags
+are a second column.
+
+**Fixtures:** committed google.com SERP HTML in `tools/catalog/fixtures/` —
+knowledge-panel ISBN+genre extracts; organic-only pages extract nothing; the
+fetcher refuses any host other than `www.google.com/search`.
+
 ## Data layout
 
 ```text
@@ -55,6 +149,8 @@ $BOOK_SPINES_DATA/
     full.sqlite + full.json
     ios_en.sqlite + ios_en.json
     dev_smoke.sqlite
+    manual_ingest/               # ingest_book_url.py JSON (pipeline hook later)
+    google_search/               # 100-book google.com probe cache (sample.json, html/)
 ```
 
 Profiles: [`tools/catalog/profiles.yaml`](../tools/catalog/profiles.yaml) (JSON mirror for stdlib-only).
@@ -95,6 +191,324 @@ python tools/catalog/build_ios_en_from_goodreads.py \
   --matched-goodreads $BOOK_SPINES_DATA/derived/book-catalog/goodreads/matched_goodreads.jsonl.gz \
   --output $BOOK_SPINES_DATA/derived/book-catalog/ios_en_shelf.sqlite
 ```
+
+## GR-first on-device catalog
+
+Living plan: [`.cursor/plans/gr-first_on-device_catalog_f086fc4a.plan.md`](../.cursor/plans/gr-first_on-device_catalog_f086fc4a.plan.md). Supersedes the matcher-loop plan (Stages 1/2/2b/2h/2i/2j of that plan stay done; its leftover items are backlog on the new plan).
+
+### 1. Purpose
+
+Enhance on-device OCR match results. A photographed book spine gets OCR'd, then matched against the on-device catalog by title/author text — a book that isn't a row in that catalog can never be correctly identified, and every extra irrelevant row is a chance for a false match. Today's catalog (`ios_en_shelf.sqlite`, 250,000 English Open Library works) has already been measured, in prior OCR-match testing against this repo's larger-DB experiments, to trade recall for precision: a bigger candidate pool increases the odds *some* row matches, but proportionally increases false-positive matches too. Most of those 250,000 rows have no independent evidence any real person has ever seen or owned that book.
+
+### 2. How it does this
+
+Replace "OL's 250k most-cited works, boosted by Goodreads signal where available" with "only the ~60,652 books Goodreads' own popularity data (Listopia list appearances + ratings counts) actually vouches for." Open Library stops being the *source* of catalog rows and becomes a read-only *enrichment* lookup (edition count, ISBN, canonical spelling) for the subset of those 60,652 books that already resolved to a real OL work. This caps the candidate pool at ~24% of today's size using only rows with real-world popularity evidence, which is the direct, structural fix for the precision problem already observed — not a new heuristic, a removal of the thing causing it (the non-Goodreads-backed padding rows).
+
+### 3. Constraints the catalog must meet
+
+- No `"goodreads"`/`"gr"` string anywhere in the shipped `.sqlite` (existing rule, `AGENTS.md` / prior plan's 2j-4 — already enforced by tests, must keep holding under the new build path).
+- English-only by default (`ios_en_shelf` naming) — the language gate must apply to **every** row, including gap-filled synthetic ones. Today it only checks OL's per-work language column, which gap-filled rows don't have — that's the currently-unfixed leak (found while investigating the 60,652-row matcher output: 206 of 1,721 gap-filled rows are declared non-English by Goodreads' own data, 925 more have no language signal at all).
+- One row per real-world distinct book. No two rows may share a normalized (title, author) text under different `work_key`s unless they're genuinely different works — found in the same investigation: 3,936 such groups across 7,929 work_keys in the current GR-matched population, an Open-Library-inherited data-quality pattern.
+- `full.sqlite` stays read-only and unmodified — used only for point lookups keyed by `work_key`, never bulk-copied, never mutated, never needs a rebuild for this pipeline to be correct. This preserves its role as the fixed, unmodified reference corpus for matcher regression testing and the OCR recall/precision experiments already run against it.
+- Must not regress matcher *decisions* — `match_goodreads.py`'s join logic, `bibliographic_join.py`, and the Stage 2 eval/acceptance-gate tooling stay as they are. Stage B adds a persisted `language` field on matcher output; it does not change isbn / title_author / ambiguous / unmatched classification.
+- Every shipped row keeps a usable popularity signal (`shelf_score`/`popularityRank`) for on-device ranking when a runtime shortlist cap applies.
+
+### 4. How it's built — data flow
+
+```mermaid
+flowchart TD
+    subgraph inputs [Read-only inputs]
+        GR["matched_goodreads.jsonl.gz (~67,852 rows: isbn / title_author / ambiguous / unmatched, shelf_score, fallback fields)"]
+        BSA["book_show_api.jsonl (declared language per GR book_id)"]
+        FullDB["full.sqlite (35.6M OL works -- untouched, point-lookup only)"]
+    end
+
+    GR --> LangGate["Language gate: keep rows whose GR-declared language is English (BSA join); replaces OL-column-only gate"]
+    BSA --> LangGate
+    LangGate --> Dedup["Match-field dedup: collapse same normalized (title, author) resolving to >1 work_key, keep best-ranked"]
+    Dedup --> Split{"Has real work_key? (isbn / title_author / fallback-attached >= score floor)"}
+    Split -->|yes| Enrich["Point-lookup enrichment by work_key: editionCount, ISBN, canonical title/author"]
+    FullDB --> Enrich
+    Split -->|no, but popular enough| GapFill["Gap-fill: synthetic row, gapfill: workKey prefix"]
+    Enrich --> Scratch["Scratch catalog db (hardcoded BookCatalog schema -- no full.sqlite data copy)"]
+    GapFill --> Scratch
+    Scratch --> Rerank["rerank_popularity: blend OL edition-count rank with shelf_score"]
+    Rerank --> CatalogBuild["catalog-build --subset-from scratch --output ios_en_shelf.sqlite"]
+    CatalogBuild --> QualityGate["check_catalog_quality.py on shipped file: no split work-keys, no empty title/author, no source-name leak"]
+    QualityGate --> Install["--install-ios copies ios_en_shelf.sqlite into book-id-ios Resources (this plan rewires this from ios_en)"]
+```
+
+Brief explanation of each manipulation:
+
+- **Language gate** moves from "OL's per-work language column, so gap-filled rows are unchecked" to "Goodreads' own declared language, joined by `book_id`, checked for every row regardless of match method." Closes the leak structurally, not with a bolt-on filter.
+- **Match-field dedup** is new and runs only over the ~52,509 real-work-matched rows (not all 35.6M `full.sqlite` rows) — cheap, and independent of whether `full.sqlite` itself ever gets the equivalent fix upstream.
+- **Enrichment** is a point `SELECT ... WHERE workKey = ?` per matched row, not a bulk copy — this is what lets `full.sqlite` stay untouched.
+- **Scratch db** is an empty BookCatalog-shaped file (hardcoded schema + recorded `grdb_migrations`; not a `full.sqlite .schema` dump — FTS shadow tables collide with the migrator), then populated only with the gated/deduped/enriched/gap-filled GR rows — avoids copying `full.sqlite`'s ~21.7GB payload for a ~55-60k-row output.
+- **Quality gate** (`check_catalog_quality.py`) runs on the shipped sqlite after `catalog-build`, not on scratch. Asserts no split work-keys, no empty title/author, no `"goodreads"` leak. The `languages` column check no-ops on shipped output (column is not copied); Stage B is the language assertion.
+
+### 5. Current state — reused vs. modified
+
+**Reused unchanged:**
+
+- `tools/catalog/bibliographic_join.py` and matcher *decisions* in `match_goodreads.py`.
+- `full.sqlite` — untouched, read-only.
+- `tools/catalog/eval_canaries.py`, `acceptance_gate.py`, `eval_popularity_ranking.py` — matcher-side eval tooling.
+- `attach_fallback_matches`, `gap_fill_unmatched`'s collision guards, `default_work_key`, `normalize_for_search` — reused, re-sequenced into the new flow (Stage D).
+- `Sources/catalog-build/CatalogOLBuild.swift`'s `buildFromSubset` and the `books`/`book_isbns`/`books_fts` schema.
+- `tools/build_book_catalog.py`'s `ios_en` profile (plain OL, no Goodreads signal) — kept as a comparison baseline for future OCR precision/recall testing.
+
+**Modified/replaced:**
+
+- `match_goodreads.py` output schema (Stage B): persist `language` from `book_show_api.jsonl`. Match classification is unchanged.
+- `build_ios_en_from_goodreads.py`: Stage B adds a Goodreads-declared-language filter on every matched row (including gap-fill). Stage D replaces `copy_to_scratch(full_db)` + OL-column `prune_to_languages` with GR-first population and drops the `max_works`-driven OL top-up. Stage E runs `check_catalog_quality` on the shipped file.
+- `build_book_catalog.py`'s `--install-ios` (Stage F): install `ios_en_shelf.sqlite` instead of `ios_en.sqlite`; the `ios_en` profile itself keeps building.
+
+### 6. Final state
+
+`ios_en_shelf.sqlite` contains one row per Goodreads-evidenced book (**53,029** after language-gating, null-language English recovery, and dedup, down from 250,000; Stage J — was 44,321 at Stage I, before the `list_show` alignment fix recovered the half of every scraped page the zip had never seen), each either backed by a real OL work (enriched with editionCount/ISBN/canonical spelling) or a clean gap-fill placeholder — every row correctly language-gated regardless of source, no duplicate work-key splits for the same normalized title/author, and a generic quality gate that fails the build loudly if either property regresses. `full.sqlite` remains the untouched OL reference corpus. The plain `ios_en` profile keeps building unchanged as a baseline. This is the file installed into `book-id-ios`'s bundled Resources.
+
+### Stage record
+
+**Stage A — docs (done 2026-09-04).** This section. Old matcher-loop plan marked superseded.
+
+**Stage B — Goodreads language gate (done 2026-09-04).** `match_goodreads.py` persists `book_show_api.jsonl`'s declared `language` on every output row (`load_book_show_api_languages` / `_attach_languages`; independent of the ISBN overlay). `build_ios_en_from_goodreads.py` filters every GR row (signals, fallback, gap-fill) by that field via `filter_matched_rows_by_language` before any of those steps run. The OL-column `prune_to_languages` path was dropped in Stage D.
+
+Decisions already in the plan, not invented here:
+
+- Unknown language (null/empty) is **excluded**, same convention as `prune_to_languages` treating a missing OL language column as unknown-and-out.
+- Goodreads writes the English-language *name* (`"English"`); `ios_en_shelf`'s profile uses the OL ISO code (`eng`). The gate treats those two as the same language because that pairing is observed on the live scrape (`book_show_api` `language: "English"` vs profile `languages: [eng]`). No other ISO↔name mappings are assumed. `"French"` will not match `--languages fre` until a measured pairing is added.
+
+Implementation safeguard (not specified in the plan text; added so a stale file cannot silently empty the catalog):
+
+- A matched file whose rows have **no `language` key at all** (pre-Stage-B `matched_goodreads.jsonl.gz`) aborts the build (`MissingLanguageFieldError`) rather than treating every row as unknown. Null `language` on a post-Stage-B file is still exclude.
+
+**Stage C — match-field dedup (done 2026-09-04).** `dedupe_matched_rows_by_match_fields` collapses GR rows that share a normalized `(title, author)` across more than one `work_key`, keeping one row. Rank (Stage D added the first slot): present in `full.sqlite`, then OL-language survivor, then `edition_count`, then `ratings_count`. Does not merge metadata. Unmatched/ambiguous siblings of a title already on a real `books` row are added to `gap_fill_unmatched`'s `exclude_book_ids` after fallback-attach (`gap_fill_ids_already_in_catalog`) so they cannot insert a synthetic duplicate. Count: `run()`'s `match_field_deduped`. Runs after the Stage B language filter, before enrich.
+
+**Stage D — GR-first scratch (done 2026-09-04).** `build_ios_en_from_goodreads.py` no longer copies `full.sqlite`. `create_scratch_db` hardcodes the BookCatalog schema and records `grdb_migrations` (`v1_books_and_fts`, `v2_catalog_metadata`, `v3_isbns_and_custom_words`) so catalog-build's migrator does not re-run v1 against existing tables. A verbatim `.schema` dump was rejected: FTS5 shadow tables collide with `CREATE VIRTUAL TABLE`. Each remaining GR `work_key` is a point-lookup insert of `books` + `book_isbns` (normalized fields copied verbatim). Fallback-attach uses the same helper. `min_editions` is 0 so gap-fill `editionCount=0` rows survive `buildFromSubset`. `max_works` is a ceiling. `--intermediate-dir` / `prune_to_languages` / `populate_languages` are unused by `run()`.
+
+Decisions (not invented here):
+
+- Stale `work_key` (absent from `full.sqlite`): clear it, count `stale_work_key_lookup_misses`, set `match_method` to `unmatched` **in memory only** so the existing gap-fill gate can keep the book. Matcher output on disk is unchanged.
+- Dedup ranks "exists in `full.sqlite`" first so a high-`edition_count` stale sibling cannot drop the only enrichable `work_key`.
+- OL-language survivor is a no-op in `run()` (`work_languages={}` after dropping the intermediate). Duplicate groups resolve by existence, then edition/ratings. Accepted; reintroducing the intermediate was already decided against.
+- `ios_en_shelf` profile `min_editions: 0`.
+
+**Stage E — catalog quality gate (done 2026-09-04).** `tools/catalog/check_catalog_quality.py` is a generic read-only checker over any `books` table. `build_ios_en_from_goodreads.py` `run()` calls it on `output_path` after `catalog-build` and before deleting scratch; `CatalogQualityError` fails the build. A failing gate leaves scratch on disk.
+
+Checks:
+
+- (a) no normalized `(title, author)` (`match_field_key`) maps to more than one `workKey`
+- (b) `languages` intersects the allow-list — **skipped** when the column is absent (shipped `--subset-from` has no `languages`; scratch's hardcoded `'eng'` is not checked)
+- (c) title/author empty or whitespace-only after `.strip()` — no invented placeholder-title list
+- (d) `"goodreads"` case-insensitive in any `workKey`/`title`/`author` (2j-4). Does not scan `"gr"` in free text.
+- (e) `COUNT(*)` == `COUNT(DISTINCT workKey)` on `books`
+
+The CLI also prints report-only composition metrics (shared-title-across-authors groups) and does not fail on those.
+
+`full.sqlite` will fail (a) if you point the CLI at it — that file's OL-inherited splits are real. The build only gates `ios_en_shelf` output.
+
+**Stage F — `--install-ios` ships the shelf catalog (done 2026-09-05).** `build_book_catalog.py --install-ios` copies `catalog_dir("ios_en_shelf.sqlite")` onto book-id-ios `Sources/BookID/Resources/ios_en.sqlite` (dest name unchanged — `CatalogStore` / xcodegen contract). Fails if the shelf file is missing. Does not invoke `build_ios_en_from_goodreads.py`. `ios_en` still builds when requested; it is not the install source.
+
+**Stage G — rebuild, validate, promote (done 2026-09-05).** Rematch wrote `language` on every matcher row; match-method counts stayed identical to 2j (isbn 38179, title_author 14330, ambiguous 1907, unmatched 6236; 60652 rows). Canaries vs `canaries_20260904_2j.json` and ISBN-holdout `--fold tuning` were unchanged; `acceptance_gate.py` accepted. `full.sqlite` books stayed 35,635,421 (inode 58261381). The main-file size grew 21,690,544,128 → 22,550,388,736 at 2026-09-05 07:44 when a leftover WAL checkpointed; no row-count change.
+
+Shipped `ios_en_shelf.sqlite`: **38,572** works (was 250,000), 440,915 ISBNs, 56 MB. Build: `language_excluded` 14,092, `match_field_deduped` 3,483, `scratch_match_field_deduped` 4, `enriched` 39,711, `fallback_attached` 14, `fallback_conflicts` 8, `gap_filled` 581, `stale_work_key_lookup_misses` 0. Quality gate passed. Promoted onto book-id-ios `Sources/BookID/Resources/ios_en.sqlite` (dest name unchanged).
+
+The first catalog-build failed the Stage E gate: four OL-copied titles normalized onto the same match-field key across two `workKey`s (e.g. `Lust & wonder` vs `Lust and Wonder`). Stage C never sees those — it only has Goodreads text. `dedupe_scratch_books_by_match_fields` applies the same keep-one rule on scratch after enrich/fallback/gap-fill and before rerank: `editionCount`, then `ratingsCount`, then earlier `id`. Deletes the loser from `books`, `book_isbns`, and `goodreads_signals`. Does not merge metadata. The gate was not weakened.
+
+**Stage H — null-language English recovery + manual ingest (done 2026-09-05).** OCR matching is English-only. Declared non-English still out. Null `language` is no longer a blanket exclude.
+
+`tools/catalog/title_language.py` estimates title language (script + function words). `strict` if the row has a `work_key` (ships via enrich); `loose` if not (still gap-fill ratings-gated). Abstain stays exclude on the estimator. has-`work_key` abstain may keep if the OL intermediate `languages` set intersects the profile (point-filter of `works.jsonl.gz`; `full.sqlite` has no `languages` column). Does not override a declared language. `en` is treated as `eng`/`English` (Google Books / manual ingest pairing).
+
+Holdout is edition-gold (GR `language`), which is the wrong bar for OCR: 348 strict/has_wk "false keeps" vs declared-other; 56 of those are cognate-only English hits (`a`/`in`/…). The rest are English titles on a non-English GR edition (beneficial for OCR). Do not report 24.6% as title-level error.
+
+Gap-fill floor lowered **1000 → 500** on the measured null unmatched/ambiguous curve (loose-english ∩ ≥1000 = 562; ≥500 = 679). Not lower: those rows have no OL identity.
+
+`--manual-ingest-dir` inserted all six JSON files (`manual_ingest_skipped_dup` 0).
+
+Rebuild shipped **44,408** works (was 38,572; **+5,836**), 495,815 ISBNs, 63 MB. `language_excluded` 4,143 (was 14,092). Estimator: `language_estimated_kept_has_wk` 4,975, `language_estimated_kept_no_wk` 2,676, `language_ol_fallback_kept` 2,298. Gap-fill 1,399 (was 581). `match_field_deduped` 3,918, `scratch_match_field_deduped` 7. Quality gate passed. `full.sqlite` books still 35,635,421 (inode 58261381). Promoted onto book-id-ios `Sources/BookID/Resources/ios_en.sqlite`.
+
+Row-count levers (candidates, not additive — Stage C/scratch dedup collapse collisions): title_author/isbn title-estimator 4,975; has-`work_key` OL-language abstain fallback 2,298; ambiguous/unmatched gap-fill 1,399 (was 581 at the 1,000 floor); manual ingest 6.
+
+**Stage I — unique workKey + gap-fill collision order (done 2026-09-05).** Scratch `workKey` is now UNIQUE; `gap_fill_unmatched` sorts by `ratings_count` desc so `INSERT OR IGNORE` keeps the most-rated collision.
+
+Quality gate (e) fails on duplicate workKeys. Shipped file: **44,321** rows, 44,321 distinct workKeys, 0 duplicate workKey groups (was 44,408 / 44,321 / 87 extra rows). Composition (report-only): `shared_title_groups` 1506, `shared_title_extra_rows` 2107.
+
+Build JSON from this rebuild: `gap_filled` 1312 (was 1399), `total_books` 44321, `manual_ingest_inserted` 6, `match_field_deduped` 3918. Floor stayed 500.
+
+`custom_words` 1619 (was 1623). Removed: Andrzej, Hugo, Misba, Murakami. Author Misba book rows 46 → 4 (4 distinct works both times).
+
+OCR retrieval replay (`experiment_match_algorithms.py`, recorded run `CFBA76E6-53F8-4F07-A8CF-051326ABA660`, bookcase oracle, 89 spines). The production row is telemetry and ignores `--db`; it stayed 4/89 exact, 48/89 contains on all three catalogs. Catalog-comparison rows (these query `--db`): token_set_ratio contains: ios_en 19/89, stageH 14/89, stageI 14/89; bm25_rank_only contains: ios_en 21/89, stageH 17/89, stageI 17/89; WRatio contains: ios_en 13/89, stageH 13/89, stageI 13/89.
+
+Recognition: `spine-id` on `optimize-gemini` `bookcase.jpg`, stageH catalog vs stageI catalog, 107 spines, 107/107 `assembledText` identical when paired by nearest `(cx,cy)`. Per-run spine ids are fresh UUIDs and cannot be joined.
+
+Caveat (already in the plan): one scene, 89 oracle spines, contains-hit is substring containment.
+
+Promoted onto book-id-ios `Sources/BookID/Resources/ios_en.sqlite`. `full.sqlite` untouched.
+
+500-floor stays 500. Shipped synthetic gap-fill rows (`workKey LIKE 'gapfill:%'`): **1,314**. Would not ship if the floor were still 1000: **379** unmatched+ambiguous rows with no `work_key` and 500 ≤ `ratings_count` < 1000 in `matched_goodreads.jsonl.gz`.
+
+**Stage J — `list_show` two-anchor alignment (done 2026-09-05).** Every stage
+above ran on mispaired scrape data. `list_show` `book_urls` carries **two
+anchors per book** (cover link + title link, the same id twice in a row) while
+`titles`/`authors`/`rating_texts` carry one slot per book. The zip paired
+`titles[j]` with `urls[j]`, so on a 100-book page it walked only the first ~50
+ids — each paired with another book's title, author and ratings — and never saw
+the rest at all. Present since the pipeline began; not introduced by 2j.
+
+*Why the slug proves the pairing.* The URL slug travels in the same string as
+the id, so slug-vs-title agreement is ground truth for the pairing with no
+external lookup. It only works if normalization mirrors Goodreads' own slugger:
+lowercase and drop everything outside `[a-z0-9]`, with **no** accent folding —
+Goodreads *deletes* accented characters (`Séance` → `s-ance`) rather than
+transliterating them. Measured over all 88,507 checkable rows in the 24 live
+raw files:
+
+| Normalization | Row agreement |
+|---|---|
+| Fold accents, delete `-` (the guard's first attempt) | 42.86% |
+| Separators → space, fold accents | 92.00% |
+| Strip separators, fold accents | 98.97% |
+| **Strip separators, delete non-ASCII** | **100.00%** |
+
+The first row is why a slug guard is worthless without this measurement: at 43%
+"agreement" it read correct data as scrambled and dropped 857 of 895 records,
+cutting recoverable titled ids to 3,339 — worse for coverage than the bug.
+
+*Fix* (`zip_list_show_record`, `list_show_popularity.py`): collapse consecutive
+duplicate book ids in `book_urls` before zipping; skip individual rows whose
+slug disagrees with their title; keep a record-level agreement tripwire
+(`_SLUG_GUARD_MIN_AGREEMENT` 0.7, min 3 checkable) for a wholly scrambled
+record. Row-level skipping matters because all-or-nothing discards up to 100
+good books for one bad row, and a partially scrambled page above the threshold
+would still emit its bad rows. The threshold stays 0.7 deliberately: with
+correct normalization no live record falls below 0.95, so it costs nothing and
+stays robust to unusual titles, while a scrambled record scores near 1%.
+
+*Verification* — `diagnose_list_show_truncation.py`'s `alignment` block replays
+the pre-fix index zip beside the current one (unit tests use synthetic fixtures
+and cannot see a scrape-shape regression). Live: **0** records dropped, **0**
+rows skipped, 88,507/88,507 slug agreement, and all 895 records at equal
+identity length after collapse. Titled `book_id`s **50,070 → 67,852**
+(+17,782, **0 lost**); **17,977** shared ids were carrying another book's title.
+
+*Rematch* (`matched_goodreads.preAlign.jsonl.gz` is the stage-tagged before):
+60,652 → **67,852** rows, 7,200 new `book_id`s, none removed. `isbn`
+38,179 → 38,189, `title_author` 14,330 → 17,283, `unmatched` 6,236 → 9,358,
+`ambiguous` 1,907 → 3,022. **20,091** of the pre-existing 60,652 rows had their
+title corrected; 5,715 changed `work_key`. More `unmatched` is the intended
+direction: a mispaired *popular* title matched OL easily, and the correct
+obscure title often does not.
+
+*The false-merge shape was not what "false merge" usually means.* `work_key`
+was already right — the ISBN comes from `book_show_api` keyed on `book_id`,
+which was never mispaired. The *title text* was another book's. Book 769955
+shipped as "Twilight (The Twilight Saga, #1)" on `/works/OL83091W`
+(*The Magic School Bus at the Waterworks*); 16285986 as "Where the Crawdads
+Sing" on *The Mile-Marker Party*; 43815153 as "The Hobbit" on *What Do You
+Say?*. All three now carry their own titles on the same `work_key`.
+
+*The acceptance gate false-rejected, and why.* `identity_recall` 0.8151 →
+0.7837 and `conflict` 1078 → 2007 look like a regression but are not
+comparable: `gold_pairs` **doubled** (14,481 → 29,488) and
+`gold_quality_excluded` collapsed (9,216 → 1,164). `filter_unreliable_gold`
+drops a pair when the *querying book's* author disagrees with the gold work's
+author — under mispaired data that filter was discarding our own corruption, so
+the old baseline was computed on a pre-cleaned, easier subset.
+`eval_isbn_holdout_intersection.py` (new) measures like-for-like: same 30,647
+gold ids, one shared OL index, same matcher code, `filter_unreliable_gold=False`
+so only the title/author text differs.
+
+| Metric | preAlign | aligned | Δ |
+|---|---|---|---|
+| `identity_recall` | 0.5502 | 0.7550 | **+20.5 pt** |
+| `exact_recall` | 0.4987 | 0.6850 | +18.6 pt |
+| `precision` | 0.7407 | 0.9233 | +18.3 pt |
+| `conflict` | 7,947 | 2,350 | **−70%** |
+
+Accepted on that evidence, not by relaxing the recall rule. Gate changes:
+`conflict` is now rate-normalized against `gold_pairs` (no absolute tripwire —
+it counts disagreements on an eval-only gold set whose size tracks ISBN-harvest
+coverage, so a ceiling would reject every legitimate gold-set expansion), and
+`notes` reports a gold-population shift without touching the verdict. The
+`identity_recall` rule is unchanged, so the reject still stands and now
+explains itself. Canaries: `suspicious_duplicate_targets` **8 → 5** while the
+`title_author` population grew 21%. Ranking Spearman (`--fold all`)
+**0.8117 → 0.9928** — an independent confirmation, since popularity signals had
+been attached to the wrong titles.
+
+*Shelf rebuild:* **44,321 → 53,029** rows; 43,520 `workKey`s retained, 9,509
+added, 801 dropped. **Zero** retained rows changed title — the shipped title
+always came from OL for a real `workKey`, so the shipped damage was never wrong
+text. It was **popularity attribution**: an obscure work inherited a
+bestseller's `ratings_count`. 10,045 retained rows (23.1%) moved more than 10
+percentile points in `popularityRank`, 2,892 moved more than 25, and 11 of the
+801 dropped rows had been in the old top 10%. This corrects the plan's
+prediction of "−13.7k junk rows": those works are real books that were merely
+ranked as bestsellers, so they were re-ranked, not removed. Build JSON:
+`gap_filled` 1,577, `total_books` 53,029, `match_field_deduped` 132,
+`language_excluded` 5,718, `fallback_attached` 35, `manual_ingest_inserted` 6.
+Shipped `gapfill:` rows 1,579. Quality gate ok; `shared_title_groups`
+1506 → 1865, `shared_title_extra_rows` 2107 → 2694. `full.sqlite` unchanged:
+35,635,421 rows, inode 58261381.
+
+*Quality gate narrowing (Stage E rule (d)).* `assert_no_data_source_leak` now
+scans any `workKey`, but `title`/`author` only on synthetic `gapfill:` rows —
+the text this pipeline authors. `/works/OL25960357W` "Goodreads Best Poems
+2020" is a real self-published anthology with five named authors, recovered by
+this fix (previously `ambiguous`, so it never shipped and the check never
+fired). On a real OL row that text is OL's own field, so blocking a build on it
+would reject correct data whenever a book is named after a platform.
+
+*OCR replay — the goal metric did not move.* Production is telemetry and
+ignores `--db` (4/89 exact, 48/89 contains on all three catalogs). The
+catalog-sensitive rows, vs Stage I: `token_set_ratio` contains 14 → **13**,
+`bm25_rank_only` 17 → **17**, `WRatio` 13 → **14**. Flat within ±1 spine. And
+`ios_en` (250k) still leads: `token_set_ratio` **19**, `bm25_rank_only` **21**,
+`WRatio` 13.
+
+Stated plainly, as the plan required: **the corrected 53k shelf does not beat
+the 250k `ios_en` on retrieval.** On this oracle, catalog *size* is the lever,
+not row quality — the 89 spines are dominated by travel guides and hiking
+titles (Lonely Planet, Rick Steves, regional trail books), a genre nearly
+absent from Goodreads Listopia, and the production failures are retrieval and
+OCR problems ("lonely planet Ireland" → "Ireland"), not rows carrying the wrong
+book. The alignment fix is unambiguously correct on every intrinsic measure and
+the catalog is better founded, but the GR-first premise still needs revisiting
+for retrieval *breadth*, and this oracle cannot see the improvement that was
+made. A scene with mainstream fiction would be a fairer instrument.
+
+*Shipped alongside — asymmetric numeric-mismatch guard (S4c).* In
+`title_score`, when exactly one side carries a standalone volume/part number,
+the score is capped at `TITLE_ACCEPT - 1` (89.0) so the pair cannot reach
+`title_author`. Live blast radius is **14 of 14,330** `title_author` rows
+(0.10%), and they read as genuine installment false merges: both halves of
+*A Dance with Dragons* pointing at the combined work, the *Game of Thrones*
+graphic novel at the novel. All 14 keep their OL attachment, because 89 still
+clears the `fallback_score >= 80` floor — the guard removes false confidence
+without costing coverage. The year-alias path is unaffected (`1984` is not a
+standalone number under the 1–99 rule, and `titles_identity` returns first).
+
+*Found, not fixed.* `Goodreads Best Poems 2020` and `Goodreads Best Poems 2022`
+both matched `/works/OL25960357W` — a year-in-title false merge that S4c's
+asymmetric numeric guard does not catch, because it only treats a standalone
+1–99 as a volume number. Separately, `build_book_catalog.py --install-ios` on
+its own used to fall through to the default `ios_en` build and re-download the
+OL dumps for what is a file copy; it now installs and exits.
+
+#### Shelf rebuild acceptance
+
+Standing recipe after each shelf rebuild:
+
+```bash
+D="$BOOK_SPINES_DATA/derived/book-catalog"
+RUN="$HOME/Library/Application Support/BookID/telemetry/runs/CFBA76E6-53F8-4F07-A8CF-051326ABA660/run.json"
+ORACLE=/Users/joebr/dev/optimize-gemini/fixtures/oracles/bookcase.json
+.venv/bin/python3 tools/experiment_match_algorithms.py \
+  --run-json "$RUN" --oracle "$ORACLE" --db "$D/ios_en_shelf.sqlite"
+.venv/bin/python tools/catalog/check_catalog_quality.py --db "$D/ios_en_shelf.sqlite"
+```
+
+The production table row is a telemetry reference; the `--db` comparison is the algorithm rows (`token_set_ratio` / `bm25` / `WRatio`).
 
 #### GR↔OL join (title+author, then ISBN overlay)
 
@@ -142,8 +556,10 @@ the matcher, use harvested ISBNs that hit `book_isbns` as gold, report exact
 author — the right answer when OL split one work across several keys).
 
 `match_method` values: `title_author`, `isbn`, `ambiguous`, `unmatched`.
-`build_ios_en_from_goodreads.py` still treats only `unmatched`/`ambiguous`
-as gap-fill candidates.
+`build_ios_en_from_goodreads.py` treats `unmatched`/`ambiguous` as gap-fill
+candidates, except `ambiguous` rows with a high enough `fallback_score` —
+see "Reusing real OL candidates instead of gap-filling (2j)" below, those
+get real OL metadata attached instead via `attach_fallback_matches`.
 
 #### Coverage gap: books never on a seeded list (fixed)
 
@@ -451,6 +867,157 @@ than a single-character fold, with its own false-merge risk to check
 (unlike the apostrophe fix, "and" is a real word that could appear
 elsewhere in a title, not just as a conjunction standing in for "&").
 
+#### Reusing real OL candidates instead of gap-filling (2j)
+
+Motivated by an explicit product constraint: for OCR matching, one catalog
+entry with no volume/edition information beats no entry at all. A popular
+book that's `unmatched`/`ambiguous` today either gets nothing, or (if
+popular enough) a synthetic `gap_fill_unmatched` row carrying only GR's own
+title/author text, no OL-verified edition data. 2j closes small
+normalization gaps found while investigating that, then makes the matcher
+reuse real OL candidates it already finds internally, before falling back
+to that synthetic row.
+
+**2j-4 — no data-source name in the shipped catalog.**
+`gap_fill_unmatched`'s synthetic `workKey` prefix changed from
+`"goodreads-gapfill:"` to `GAP_FILL_WORK_KEY_PREFIX = "gapfill:"`
+(`tools/catalog/build_ios_en_from_goodreads.py`) — the old prefix leaked
+the data source into the shipped on-device SQLite. New regression tests
+(`TestNoDataSourceLeakInShipped`) assert the prefix and every gap-filled
+`workKey`/`title`/`author` never contain "goodreads".
+
+**2j-5a–d — four normalization gaps, found probing `full.sqlite` for real
+candidates** (same investigative pattern that found 2i's apostrophe bug):
+
+| | Gap | Fix |
+|---|---|---|
+| 5a | Invisible Unicode format characters (zero-width space, ZWNJ/ZWJ, BOM) inside a title silently broke matching — found via a real GR title with an embedded ZWSP | `normalize_for_search`/`normalizeForSearch` skip any character with Unicode general category `Cf` |
+| 5b | `.` vs `/` as a date-title separator ("11.22.63" GR / "11/22/63" OL, 49 editions) | `.` joins `/` in the decorative-punctuation strip set (checked against "J.R.R. Tolkien"/"U.S.A." for false positives — none) |
+| 5c | `&` vs "and" in the same title (Carissa Broadbent's *The Serpent & the Wings of Night* / GR's "...and the Wings of Night" — the 2i backlog item) | `&` folds to the literal word "and" (a token substitution, not a character strip — needed its own branch in both language ports, not a set-membership check) |
+| 5d | `strip_series_suffix` only matched `"(Series, #N)"`; free-text forms like `"(Book 1)"` / `"(Volume II)"` (no `#`) were left in the title core | `_SERIES_SUFFIX_FREE_TEXT_RE` extends the strip to `(book\|volume\|vol\.\|part\|bk\.)` + a cardinal number or the same Roman-numeral/word list 2h's numeric guard already built |
+
+All four are covered by new unit tests in both `test_ol_common.py` /
+`NormalizationTests.swift` (5a–5c) and `test_bibliographic_join.py` (5d).
+`tools/spine_matching_parity_fixture.py` — a *third*, deliberately
+independent Python re-implementation used only by
+`ParityIntegrationTests.swift` to catch cross-language drift — needed the
+same three normalization rules ported in by hand; `swift test` caught the
+one case (`"AT&T Vol. 2"`) where it had silently fallen behind. Worth
+remembering there are three copies of this normalization logic to keep in
+sync (`ol_common.py`, `Normalization.swift`, and this parity fixture), not
+two.
+
+**2j-0 — measuring the fallback floor before building on it.**
+`match_title_author` (`tools/catalog/bibliographic_join.py`) already
+computes a best candidate for every `ambiguous` row before declining to
+accept it — the natural fallback source. Before exposing it,
+`tools/catalog/diagnose_fallback_floor.py` (new, read-only, safe to re-run
+anytime including mid-scrape) measured whether that discarded candidate is
+actually good enough to attach as real OL metadata. Two findings:
+
+- **Ambiguous top-candidate quality is mostly poor.** Mean score 49.6/100
+  across 1,964 `ambiguous` rows; only 2.7% score ≥80, 71.1% score <60.
+  `ambiguous` only means "below `TITLE_ACCEPT` (90)," not "plausibly the
+  same book" — for most of the bucket, the true state is "no good OL
+  candidate exists," not "a close call." Unconditionally exposing every
+  ambiguous top-candidate would attach wrong-book metadata to most of the
+  population, exactly the false-merge risk `acceptance_gate.py` exists to
+  block. **Decision (asked, not silently chosen): a `fallback_score >= 80`
+  floor** gates real-metadata attachment; below it, the existing bare
+  gap-fill is safer and stays unchanged.
+- **`unmatched` rows split into three populations, only one of which any
+  planned fix touches.** By construction, `match_title_author` only returns
+  `"unmatched"` when zero candidates pass the `names_compatible` author
+  gate — so no `unmatched` row ever has a fallback candidate to expose (2j-1
+  is `ambiguous`-only, not a partial fix for `unmatched`). Of 6,275
+  `unmatched` rows: 76.3% have zero candidates in the block at all (a
+  blocking/probe gap, or genuinely absent from OL — neither a title nor an
+  author fix helps); 20.7% have candidates but none pass the author gate,
+  and of those, 126 rows (2% of all unmatched) have a *near-perfect* title
+  match (score ≥80) blocked purely by author-name format/transliteration —
+  likely real matches, the same pattern 2g's draft-verdict pass flagged
+  qualitatively (Murakami, Bulgakov, Murata). **Decision: deferred** — a
+  fix here means relaxing `names_compatible` itself, a materially different
+  and higher-precision-risk change than a `title_score` guard relaxation,
+  and needs its own guardrail design as a separate stage, not folded into
+  2j opportunistically.
+
+**2j-1 — expose the candidate instead of discarding it.**
+`bibliographic_join.TitleAuthorMatch` and `match_goodreads.MatchResult`
+gained `fallback_work_key`/`fallback_score` (populated only for
+`method="ambiguous"`, from the same top candidate already computed).
+`run()`'s output row persists both, plus `fallback_edition_count` (same
+lookup `edition_count` already uses). No matching *decision* changed by
+this stage — classification into `isbn`/`title_author`/`ambiguous`/
+`unmatched` is byte-for-byte the same logic; this only stops throwing away
+a value already computed.
+
+**2j-3 — consume the fallback in the on-device build.**
+`build_ios_en_from_goodreads.py` gained `attach_fallback_matches`, a new
+step between `prune_to_languages` and `gap_fill_unmatched`: an `ambiguous`
+row with `fallback_score >= --fallback-min-score` (80.0 default) gets
+`goodreads_signals` attached to the real OL `fallback_work_key` — no new
+`books` row, since OL already has correct title/author/`editionCount` for
+that work. Two collision guards, both resolved by *skipping*, never
+overwriting:
+
+- A `fallback_work_key` already claimed by a real (`work_key`-confirmed)
+  match elsewhere wins — that match passed `match_title_author`'s
+  acceptance threshold, strictly higher confidence than a guess.
+- Two different `ambiguous` rows guessing the *same* `fallback_work_key`
+  are broken by `ratings_count` descending; the loser falls through to
+  `gap_fill_unmatched` unchanged, which now takes an `exclude_book_ids`
+  parameter so a fallback-attached book is never *also* gap-filled.
+
+New zero-label canary (`eval_canaries.fallback_duplicate_targets` — how
+often the collision guards actually fire, without touching a database) and
+a 5th residual-label-set stratum (`fallback_attached` — see below).
+
+**Measured effect** (full `match_goodreads.py` re-run 2026-09-04,
+`full.sqlite`; includes 2j-5a–d's normalization fixes — 2j-1/2j-3 add
+fields/consumers only, no matching decision changes):
+
+| | 2i (before) | 2j (after) |
+|---|---|---|
+| `match_method`: `title_author` / `ambiguous` / `unmatched` | 14,234 / 1,964 / 6,275 | 14,330 (**+96**) / 1,907 (**-57**) / 6,236 (**-39**) |
+| `identity_recall` (`--fold tuning`, vs. persisted 2h baseline — no isbn-holdout report was separately persisted for 2i) | 0.8116 | 0.8151 |
+| `conflict` | 1,305 | 1,078 |
+| `precision` | 0.9098 | 0.9256 |
+| `false_merges` | 0 | 0 |
+| `suspicious_duplicate_targets` | 8 | 8 (unchanged) |
+| `fallback_eligible` / `fallback_conflicts_with_real_match` / `fallback_duplicate_targets` | n/a | 55 / 30 / 0 |
+
+`fallback_conflicts_with_real_match=30` is the collision guard working as
+designed, not a bug: 30 of the 55 score-≥80 ambiguous rows guessed an OL
+work a *different* GR book already really matched (typically an
+omnibus/boxed-set edge whose top candidate is the individual volume
+another row legitimately owns) — correctly skipped rather than
+overwriting a higher-confidence real match. Net: ~25 books gain real OL
+metadata instead of a bare gap-fill placeholder. `gap_fill_candidates`
+(the zero-label canary) rose 1,668 → 1,721 — this canary mirrors
+`gap_fill_unmatched`'s *old* gate and doesn't yet know about
+`fallback_attached` exclusion, so it currently overcounts what a real
+build would actually gap-fill by roughly the `fallback_attached` count; a
+real `build_ios_en_from_goodreads.py` run's own `gap_filled`/
+`fallback_attached` counts are the authoritative numbers, tracked as a
+follow-up refinement to the canary, not a correctness bug in the build
+itself. `eval_popularity_ranking.py --fold all`: Spearman 0.8117, top-1k/
+10k/50k overlap 0.648/0.783/0.938 — unchanged within noise vs. 2b-1, as
+expected since `compute_shelf_score` itself wasn't touched by 2j.
+`acceptance_gate.py` (isbn-holdout vs. 2h, canaries vs. 2i): **accepted, no
+override needed.** Full `tools/catalog` suite: 502 tests, same 1
+pre-existing unrelated flaky failure (`test_book_show_api_session_health`,
+time-dependent). `matched_goodreads.jsonl.gz` regenerated (previous
+stage-tagged copy: `matched_goodreads.2i.jsonl.gz`).
+
+**Not yet done:** `ios_en_shelf.sqlite` hasn't been rebuilt end-to-end
+against real `full.sqlite` with the new fallback mechanism live — the unit
+tests and the canary confirm ~25 real fallback candidates exist in the
+current data; the actual on-device artifact rebuild is deliberately left
+for the next full catalog rebuild rather than forced here. 2j-2 (relaxing
+`names_compatible` for the 126-row unmatched bucket) remains deferred, per
+the 2j-0 decision above.
+
 #### Trustworthy evaluation: folds, an adversarial set, and persisted baselines
 
 Tuning a matcher against the same fixed ISBN-gold set on every iteration
@@ -513,7 +1080,7 @@ most likely to be silently wrong, and closing it needs a human to look at
 the actual title/author, not another heuristic.
 
 [`tools/catalog/sample_matcher_residual_candidates.py`](../tools/catalog/sample_matcher_residual_candidates.py)
-picks *what* to review — never the answer — by sampling four strata from a
+picks *what* to review — never the answer — by sampling five strata from a
 real `matched_goodreads.jsonl.gz` run, each one a case none of the checks
 above can currently verify:
 
@@ -523,6 +1090,7 @@ above can currently verify:
 | `ambiguous_popular` | `match_method="ambiguous"`, high real `ratings_count` | The matcher found candidates but declined to pick — `candidate_*` shows its top-scored guess for reference only. |
 | `low_margin_title_author` | `match_method="title_author"` with the smallest `match_margin` | Confident enough to pick, but the closest calls — the most likely `title_author` matches to be silently wrong. |
 | `suspicious_duplicate` | one entry per `book_id` inside an `eval_canaries.suspicious_duplicate_targets` group | Multiple GR books share one `workKey` with metadata that doesn't obviously agree — asks whether *this* `book_id` really belongs there. |
+| `fallback_attached` (2j-3) | `match_method="ambiguous"` with `fallback_score >= --fallback-min-score` | Exactly the population `attach_fallback_matches` gives real OL metadata to instead of a bare gap-fill row — directly validates the `fallback_min_score=80.0` floor chosen from the 2j-0 measurement above. |
 
 ```bash
 python tools/catalog/sample_matcher_residual_candidates.py \
@@ -614,6 +1182,9 @@ from, not Goodreads' own per-book category system** (`bookGenres`, sourced from 
 available via a separate, not-yet-built `book_show` scrape of individual book pages — see the module docstrings
 in `tools/scrape_goodreads_lists.py` / `tools/catalog/match_goodreads.py` for that distinction). Roughly ~19% of
 matched books carry more than one tag simply because they appear on more than one seed list.
+A 100-book google.com probe that maps Google knowledge-panel genre labels onto
+`book_show_api` genres (Listopia as a second column) is documented above —
+see **Google.com enrichment probe**.
 
 `tools/catalog/match_goodreads.py` also writes `genre_tags.json` next to `matched_goodreads.jsonl.gz` on every
 run — a tag -> display-name lookup built from `goodreads_seed_lists.yaml`'s optional `short_label`/`list_title`
@@ -705,6 +1276,20 @@ The Goodreads side of this pipeline is a **consumer of a separate, generic tool*
 correct, but it means the JSONL **field contract** between the two repos is easy to break silently
 by editing a profile without updating this side (see `scrape-harness/README.md`'s own "Consumers"
 section for the same contract documented from the tool's point of view).
+
+**Open field-contract defect (Stage J).** `list_show`'s `book_urls` selector
+matches **both** anchors Goodreads renders per row (the cover image link and
+the title link), so `book_urls` arrives at 2× the length of `titles` /
+`authors` / `rating_texts` with each id repeated consecutively. That silently
+mispaired every consumer of the raw JSONL until 2026-09-05; `book-train` now
+collapses consecutive duplicate ids in `zip_list_show_record` and verifies the
+pairing by URL-slug agreement. This is exactly the "easy to break silently"
+case above, and the *consumer-side* fix is the safe one because the raw JSONL
+already on disk has the doubled shape and must keep parsing. Fixing the
+selector upstream would make `book_urls` 1:1 for new scrapes; the collapse is
+idempotent and would keep working, but do not change the selector without
+re-running `diagnose_list_show_truncation.py` afterwards. Editing that repo is
+out of scope here.
 
 Profiles used, all under `scrape-harness/sites/goodreads/profiles/`:
 
@@ -971,9 +1556,11 @@ applied in `retrieveRoleAware`/`retrieveCandidates` before any shortlist cap.
 
 ## book-id-ios
 
-Bundle `ios_en.sqlite` under `Sources/BookID/Resources/` (optional resource — build with
-`--install-ios`). `CatalogStore` copies it to Application Support on first launch. On macOS,
-falls back to `$BOOK_SPINES_DATA/derived/book-catalog/ios_en.sqlite` when the bundle is absent.
+Bundle `ios_en.sqlite` under `Sources/BookID/Resources/` — that filename is an app
+contract. `--install-ios` copies already-built `ios_en_shelf.sqlite` onto this name,
+not the `ios_en` profile. `CatalogStore` copies it to Application Support on first
+launch. On macOS, falls back to `$BOOK_SPINES_DATA/derived/book-catalog/ios_en.sqlite`
+when the bundle is absent (that fallback path is unchanged).
 
 ## CLIs
 
@@ -1071,6 +1658,7 @@ python tools/catalog/test_mullvad_rotate.py
 python tools/catalog/test_container_scrape.py
 python tools/test_run_book_show_api_loop_detached.py
 python tools/catalog/test_bench_book_show_api_pacing.py
+python tools/catalog/test_ingest_book_url.py
 swift test --filter BookCatalogTests
 swift test --filter BookCatalogISBNAndRoleRetrievalTests
 swift test --filter CLIIntegrationTests

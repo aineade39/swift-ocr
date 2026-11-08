@@ -21,8 +21,8 @@
     "ios_en_shelf": {
       "max_works": 250000,
       "languages": ["eng"],
-      "min_editions": 2,
-      "description": "iOS bundle — like ios_en, but popularityRank is re-ranked (and gap-filled) using Goodreads Listopia shelf signals instead of raw OL edition count alone.",
+      "min_editions": 0,
+      "description": "iOS bundle — Goodreads-vouched works only (OL point-lookup enrichment + gap-fill). min_editions is 0 so gap-fill rows (editionCount=0) ship; max_works is a ceiling, not an OL top-up.",
       "custom_build_script": "tools/catalog/build_ios_en_from_goodreads.py"
     }
   }

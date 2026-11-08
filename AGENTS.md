@@ -132,7 +132,8 @@ Canonical detail: [`docs/BOOK_CATALOG.md`](docs/BOOK_CATALOG.md).
 # Fixture smoke (no OL download)
 python tools/build_book_catalog.py --profile dev_smoke --fixture Tests/fixtures/ol-mini
 
-# Full automated pipeline
+# Full automated pipeline (--install-ios copies ios_en_shelf.sqlite onto
+# book-id-ios Resources/ios_en.sqlite; build the shelf file first)
 python tools/build_book_catalog.py --all --install-ios
 
 # CSV catalog (small lists)

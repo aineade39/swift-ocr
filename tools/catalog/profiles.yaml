@@ -23,10 +23,11 @@ profiles:
   ios_en_shelf:
     max_works: 250000
     languages: [eng]
-    min_editions: 2
+    min_editions: 0
     description: >-
-      iOS bundle — like ios_en, but popularityRank is re-ranked (and gap-filled)
-      using Goodreads Listopia shelf signals instead of raw OL edition count alone.
+      iOS bundle — Goodreads-vouched works only (OL point-lookup enrichment +
+      gap-fill). min_editions is 0 so gap-fill rows (editionCount=0) ship;
+      max_works is a ceiling, not an OL top-up.
     # NOT built by tools/build_book_catalog.py's generic subset-from path — that
     # path can't apply a language filter to a subset build at all (see
     # Sources/catalog-build/CatalogOLBuild.swift's buildFromSubset, which has no
