@@ -1,0 +1,23 @@
+{
+  "min_support": 1,
+  "low_n": true,
+  "labels": {},
+  "sample": {
+    "seed": 42,
+    "requested": 100,
+    "population_n": 60652,
+    "mix": {
+      "n": 100,
+      "has_isbn": 83,
+      "missing_isbn": 17,
+      "has_api_genres": 89,
+      "missing_api_genres": 11,
+      "has_listopia_genres": 86
+    }
+  },
+  "live": {
+    "stopped": "captcha",
+    "n_results": 0,
+    "host": "www.google.com/search"
+  }
+}

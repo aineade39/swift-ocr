@@ -1,0 +1,82 @@
+{
+  "description": "Offline Google Books volumes for tools/catalog/test_ingest_book_url.py. Keyed by the exact intitle/inauthor query ingest_book_url.google_books_query emits.",
+  "by_query": {
+    "intitle:\"Love and Pickleball\" inauthor:\"Kira Brady\"": [
+      {
+        "id": "gb-love-pickleball",
+        "saleInfo": {"isEbook": false},
+        "volumeInfo": {
+          "title": "Love and Pickleball",
+          "authors": ["Kira Brady"],
+          "publishedDate": "2025-11-01",
+          "language": "en",
+          "industryIdentifiers": [
+            {"type": "ISBN_13", "identifier": "9798993254517"},
+            {"type": "ISBN_13", "identifier": "9798993254500"}
+          ]
+        }
+      }
+    ],
+    "intitle:\"Kisses and Kettlebells\" inauthor:\"Kira Brady\"": [],
+    "intitle:\"Hearts of Fire\" inauthor:\"Kira Brady\"": [
+      {
+        "id": "gb-hearts-fire",
+        "saleInfo": {"isEbook": false},
+        "volumeInfo": {
+          "title": "Hearts of Fire",
+          "authors": ["Kira Brady"],
+          "publishedDate": "2012",
+          "language": "en",
+          "industryIdentifiers": [
+            {"type": "ISBN_13", "identifier": "9781481555630"}
+          ]
+        }
+      }
+    ],
+    "intitle:\"Hearts of Darkness\" inauthor:\"Kira Brady\"": [
+      {
+        "id": "gb-hearts-darkness",
+        "saleInfo": {"isEbook": false},
+        "volumeInfo": {
+          "title": "Hearts of Darkness",
+          "authors": ["Kira Brady"],
+          "publishedDate": "2012",
+          "language": "en",
+          "industryIdentifiers": [
+            {"type": "ISBN_13", "identifier": "9781420124569"}
+          ]
+        }
+      }
+    ],
+    "intitle:\"Hearts of Shadow\" inauthor:\"Kira Brady\"": [
+      {
+        "id": "gb-hearts-shadow",
+        "saleInfo": {"isEbook": false},
+        "volumeInfo": {
+          "title": "Hearts of Shadow",
+          "authors": ["Kira Brady"],
+          "publishedDate": "2013",
+          "language": "en",
+          "industryIdentifiers": [
+            {"type": "ISBN_13", "identifier": "9781420124576"}
+          ]
+        }
+      }
+    ],
+    "intitle:\"Hearts of Chaos\" inauthor:\"Kira Brady\"": [
+      {
+        "id": "gb-hearts-chaos",
+        "saleInfo": {"isEbook": false},
+        "volumeInfo": {
+          "title": "Hearts of Chaos",
+          "authors": ["Kira Brady"],
+          "publishedDate": "2014-03-26",
+          "language": "en",
+          "industryIdentifiers": [
+            {"type": "ISBN_13", "identifier": "9781420124583"}
+          ]
+        }
+      }
+    ]
+  }
+}
