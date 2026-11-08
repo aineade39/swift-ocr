@@ -14,11 +14,14 @@ _REPO = Path(__file__).resolve().parents[2]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
+import tools.catalog.list_show_popularity as list_show_popularity  # noqa: E402
 from tools.catalog.list_show_popularity import (  # noqa: E402
     BookPopularity,
     aggregate_popularity,
     iter_list_show_books,
     popularity_sort_key,
+    reset_slug_guard_stats,
+    zip_list_show_record,
 )
 
 
@@ -66,6 +69,234 @@ class TestIterListShowBooks(unittest.TestCase):
 
     def test_missing_path_yields_nothing(self) -> None:
         self.assertEqual(list(iter_list_show_books(Path("/tmp/does-not-exist-list-show.jsonl"))), [])
+
+    def test_short_signal_arrays_keep_book_url_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "1.jsonl"
+            _write_jsonl(
+                path,
+                [
+                    {
+                        "book_urls": ["/book/show/1", "/book/show/2"],
+                        "rating_texts": ["4.20 avg rating — 10 ratings"],
+                        "score_texts": ["score: 5"],
+                        "vote_texts": ["1 people voted"],
+                    }
+                ],
+            )
+            rows = list(iter_list_show_books(path))
+            self.assertEqual(rows, [(1, 10, 5, 1), (2, 0, 0, 0)])
+
+
+class TestZipListShowRecord(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_slug_guard_stats()
+
+    def test_identity_min_not_signal_min(self) -> None:
+        record = {
+            "book_urls": ["/book/show/1", "/book/show/2"],
+            "titles": ["A", "B"],
+            "authors": ["X", "Y"],
+            "rating_texts": ["only-one"],
+            "score_texts": [],
+            "vote_texts": ["v1", "v2", "v3"],
+        }
+        rows = list(zip_list_show_record(record))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["titles"], "A")
+        self.assertIsNone(rows[1]["rating_texts"])
+        self.assertIsNone(rows[1]["score_texts"])
+        self.assertEqual(rows[1]["vote_texts"], "v2")
+
+    def test_two_anchor_collapse_pairs_titles_to_distinct_book_ids(self) -> None:
+        record = {
+            "book_urls": [
+                "/book/show/11588.The_Shining",
+                "/book/show/11588.The_Shining",
+                "/book/show/830502.It",
+                "/book/show/830502.It",
+            ],
+            "titles": ["The Shining (The Shining, #1)", "It"],
+            "authors": ["Stephen King", "Stephen King"],
+            "rating_texts": ["4.20 avg rating — 100 ratings", "4.50 avg rating — 200 ratings"],
+            "score_texts": ["score: 1", "score: 2"],
+            "vote_texts": ["1 people voted", "2 people voted"],
+        }
+        rows = list(zip_list_show_record(record))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(_parse_book_id(rows[0]["book_urls"]), 11588)
+        self.assertEqual(rows[0]["titles"], "The Shining (The Shining, #1)")
+        self.assertEqual(_parse_book_id(rows[1]["book_urls"]), 830502)
+        self.assertEqual(rows[1]["titles"], "It")
+
+    def test_equal_length_single_anchor_unchanged(self) -> None:
+        record = {
+            "book_urls": ["/book/show/33.The_Lord_of_the_Rings", "/book/show/2.Harry_Potter"],
+            "titles": ["The Lord of the Rings (The Lord of the Rings, #1-3)", "Harry Potter and the Sorcerer's Stone"],
+            "authors": ["J.R.R. Tolkien", "J.K. Rowling"],
+            "rating_texts": ["4.55 avg rating — 745,415 ratings", "4.47 avg rating — 10,000 ratings"],
+            "score_texts": ["score: 42,463", "score: 1,000"],
+            "vote_texts": ["430 people voted", "10 people voted"],
+        }
+        rows = list(zip_list_show_record(record))
+        expected = [
+            {
+                "book_urls": "/book/show/33.The_Lord_of_the_Rings",
+                "titles": "The Lord of the Rings (The Lord of the Rings, #1-3)",
+                "authors": "J.R.R. Tolkien",
+                "rating_texts": "4.55 avg rating — 745,415 ratings",
+                "score_texts": "score: 42,463",
+                "vote_texts": "430 people voted",
+            },
+            {
+                "book_urls": "/book/show/2.Harry_Potter",
+                "titles": "Harry Potter and the Sorcerer's Stone",
+                "authors": "J.K. Rowling",
+                "rating_texts": "4.47 avg rating — 10,000 ratings",
+                "score_texts": "score: 1,000",
+                "vote_texts": "10 people voted",
+            },
+        ]
+        self.assertEqual(rows, expected)
+
+    def test_many_urls_one_title_yields_one_row(self) -> None:
+        urls = []
+        for bid, slug in [(11588, "The_Shining"), (830502, "It"), (123, "Foo")]:
+            u = f"/book/show/{bid}.{slug}"
+            urls.extend([u, u])
+        record = {
+            "book_urls": urls,
+            "titles": ["The Shining (The Shining, #1)"],
+            "authors": ["Stephen King"],
+            "rating_texts": ["4.20 avg rating — 100 ratings"],
+            "score_texts": ["score: 1"],
+            "vote_texts": ["1 people voted"],
+        }
+        rows = list(zip_list_show_record(record))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(_parse_book_id(rows[0]["book_urls"]), 11588)
+        self.assertEqual(rows[0]["titles"], "The Shining (The Shining, #1)")
+
+    def test_scrambled_titles_trips_slug_guard(self) -> None:
+        record = {
+            "book_urls": [
+                "/book/show/11588.The_Shining",
+                "/book/show/830502.It",
+                "/book/show/33.The_Lord_of_the_Rings",
+            ],
+            "titles": ["It", "The Lord of the Rings (The Lord of the Rings, #1-3)", "The Shining (The Shining, #1)"],
+            "authors": ["A", "B", "C"],
+            "rating_texts": ["4.0 avg rating — 1 ratings"] * 3,
+            "score_texts": ["score: 1"] * 3,
+            "vote_texts": ["1 people voted"] * 3,
+        }
+        rows = list(zip_list_show_record(record, warn_prefix="[test]"))
+        self.assertEqual(rows, [])
+        self.assertEqual(list_show_popularity.slug_guard_dropped_records, 1)
+        self.assertEqual(list_show_popularity.slug_guard_dropped_rows, 0)
+
+    def test_one_scrambled_row_skipped_siblings_survive(self) -> None:
+        record = {
+            "book_urls": [
+                "/book/show/11588.The_Shining",
+                "/book/show/830502.It",
+                "/book/show/33.The_Lord_of_the_Rings",
+                "/book/show/2.Harry_Potter",
+            ],
+            "titles": [
+                "The Shining (The Shining, #1)",
+                "It",
+                "Harry Potter and the Sorcerer's Stone",  # wrong slug pairing
+                "Harry Potter and the Sorcerer's Stone",
+            ],
+            "authors": ["A", "B", "C", "D"],
+            "rating_texts": ["4.0 avg rating — 1 ratings"] * 4,
+            "score_texts": ["score: 1"] * 4,
+            "vote_texts": ["1 people voted"] * 4,
+        }
+        rows = list(zip_list_show_record(record))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(_parse_book_id(rows[0]["book_urls"]), 11588)
+        self.assertEqual(_parse_book_id(rows[1]["book_urls"]), 830502)
+        self.assertEqual(_parse_book_id(rows[2]["book_urls"]), 2)
+        self.assertEqual(list_show_popularity.slug_guard_dropped_records, 0)
+        self.assertEqual(list_show_popularity.slug_guard_dropped_rows, 1)
+
+
+class TestSlugNormalizationAgreement(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_slug_guard_stats()
+
+    def _row(self, book_url: str, title: str) -> dict:
+        return {
+            "book_urls": [book_url],
+            "titles": [title],
+            "authors": ["Author"],
+            "rating_texts": ["4.0 avg rating — 1 ratings"],
+            "score_texts": ["score: 1"],
+            "vote_texts": ["1 people voted"],
+        }
+
+    def test_hyphen_slug_agrees_with_spaced_title(self) -> None:
+        rows = list(zip_list_show_record(self._row("/book/show/11588.pet-sematary", "Pet Sematary")))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["titles"], "Pet Sematary")
+
+    def test_underscore_slug_agrees_with_spaced_title(self) -> None:
+        rows = list(zip_list_show_record(self._row("/book/show/11588.Pet_Sematary", "Pet Sematary")))
+        self.assertEqual(len(rows), 1)
+
+    def test_non_ascii_title_slug_deletes_accented_chars(self) -> None:
+        rows = list(
+            zip_list_show_record(
+                self._row("/book/show/1.the-london-s-ance-society", "The London Séance Society")
+            )
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["titles"], "The London Séance Society")
+
+    def test_truncated_slug_prefix_of_long_title_agrees(self) -> None:
+        long_title = "The Extraordinarily Long and Winding Title That Goodreads Truncates"
+        truncated_slug = "the-extraordinarily-long-and-winding-title-that-goodreads-tru"
+        rows = list(zip_list_show_record(self._row(f"/book/show/99.{truncated_slug}", long_title)))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["titles"], long_title)
+
+
+def _parse_book_id(book_url: str | None) -> int | None:
+    if not book_url:
+        return None
+    import re
+
+    m = re.match(r"^/book/show/(\d+)", book_url)
+    return int(m.group(1)) if m else None
+
+
+class TestIterListShowBooksTwoAnchor(unittest.TestCase):
+    def test_doubled_anchor_record_returns_correct_ratings_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "135.jsonl"
+            _write_jsonl(
+                path,
+                [
+                    {
+                        "book_urls": [
+                            "/book/show/11588.The_Shining",
+                            "/book/show/11588.The_Shining",
+                            "/book/show/830502.It",
+                            "/book/show/830502.It",
+                        ],
+                        "rating_texts": [
+                            "4.20 avg rating — 745415 ratings",
+                            "4.50 avg rating — 500000 ratings",
+                        ],
+                        "score_texts": ["score: 1", "score: 2"],
+                        "vote_texts": ["1 people voted", "2 people voted"],
+                    }
+                ],
+            )
+            rows = list(iter_list_show_books(path))
+            self.assertEqual(rows, [(11588, 745415, 1, 1), (830502, 500000, 2, 2)])
 
 
 class TestAggregatePopularity(unittest.TestCase):

@@ -19,13 +19,24 @@ from tools.catalog.eval_canaries import (  # noqa: E402
     count_gap_fill_candidates,
     distribution_delta,
     evaluate_canaries,
+    fallback_duplicate_targets,
     load_matched_rows,
     match_method_distribution,
     suspicious_duplicate_targets,
 )
 
 
-def _row(book_id: int, title: str, author: str, *, work_key: str | None, method: str, ratings_count: int = 0) -> dict:
+def _row(
+    book_id: int,
+    title: str,
+    author: str,
+    *,
+    work_key: str | None,
+    method: str,
+    ratings_count: int = 0,
+    fallback_work_key: str | None = None,
+    fallback_score: float | None = None,
+) -> dict:
     return {
         "goodreads_book_id": book_id,
         "title": title,
@@ -33,6 +44,8 @@ def _row(book_id: int, title: str, author: str, *, work_key: str | None, method:
         "work_key": work_key,
         "match_method": method,
         "ratings_count": ratings_count,
+        "fallback_work_key": fallback_work_key,
+        "fallback_score": fallback_score,
     }
 
 
@@ -77,6 +90,18 @@ class TestSuspiciousDuplicateTargets(unittest.TestCase):
         report = suspicious_duplicate_targets(rows)
         self.assertEqual(report["suspicious_duplicate_targets"], 0)
         self.assertEqual(report["legitimate_duplicate_targets"], 0)
+        self.assertEqual(report["suspicious_duplicate_title_author_count"], 0)
+
+    def test_title_author_count_includes_all_scanned_rows(self) -> None:
+        rows = [
+            _row(1, "Twilight", "Stephenie Meyer", work_key="/works/AMBIGUOUS", method="title_author"),
+            _row(2, "New Moon", "Stephenie Meyer", work_key="/works/AMBIGUOUS", method="title_author"),
+            _row(3, "Dune", "Frank Herbert", work_key="/works/DUNE", method="title_author"),
+            _row(4, "Eclipse", "Stephenie Meyer", work_key="/works/X", method="isbn"),
+        ]
+        report = suspicious_duplicate_targets(rows)
+        self.assertEqual(report["suspicious_duplicate_title_author_count"], 3)
+        self.assertEqual(report["suspicious_duplicate_targets"], 1)
 
 
 class TestGapFillCandidates(unittest.TestCase):
@@ -93,6 +118,43 @@ class TestGapFillCandidates(unittest.TestCase):
     def test_missing_title_or_author_is_excluded(self) -> None:
         rows = [{"work_key": None, "match_method": "unmatched", "ratings_count": 5000, "title": None, "author": "X"}]
         self.assertEqual(count_gap_fill_candidates(rows), 0)
+
+
+class TestFallbackDuplicateTargets(unittest.TestCase):
+    def test_below_min_score_is_not_eligible(self) -> None:
+        rows = [
+            _row(1, "A", "X", work_key=None, method="ambiguous", fallback_work_key="/works/W", fallback_score=60.0)
+        ]
+        report = fallback_duplicate_targets(rows, min_score=80.0)
+        self.assertEqual(report["fallback_eligible"], 0)
+
+    def test_single_eligible_row_is_not_a_duplicate(self) -> None:
+        rows = [
+            _row(1, "A", "X", work_key=None, method="ambiguous", fallback_work_key="/works/W", fallback_score=90.0)
+        ]
+        report = fallback_duplicate_targets(rows, min_score=80.0)
+        self.assertEqual(report["fallback_eligible"], 1)
+        self.assertEqual(report["fallback_duplicate_targets"], 0)
+        self.assertEqual(report["fallback_duplicate_losers"], 0)
+
+    def test_two_rows_sharing_a_fallback_target_is_a_duplicate(self) -> None:
+        rows = [
+            _row(1, "A", "X", work_key=None, method="ambiguous", fallback_work_key="/works/W", fallback_score=90.0),
+            _row(2, "B", "Y", work_key=None, method="ambiguous", fallback_work_key="/works/W", fallback_score=85.0),
+        ]
+        report = fallback_duplicate_targets(rows, min_score=80.0)
+        self.assertEqual(report["fallback_duplicate_targets"], 1)
+        self.assertEqual(report["fallback_duplicate_losers"], 1)
+        self.assertEqual(report["fallback_duplicate_examples"][0]["work_key"], "/works/W")
+
+    def test_conflict_with_a_real_match_is_counted_separately_not_as_a_duplicate(self) -> None:
+        rows = [
+            _row(1, "A", "X", work_key="/works/W", method="title_author"),
+            _row(2, "B", "Y", work_key=None, method="ambiguous", fallback_work_key="/works/W", fallback_score=90.0),
+        ]
+        report = fallback_duplicate_targets(rows, min_score=80.0)
+        self.assertEqual(report["fallback_conflicts_with_real_match"], 1)
+        self.assertEqual(report["fallback_duplicate_targets"], 0, "a real-match conflict is not a duplicate pair")
 
 
 class TestMatchMethodDistribution(unittest.TestCase):

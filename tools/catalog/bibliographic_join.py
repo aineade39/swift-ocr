@@ -346,7 +346,16 @@ def title_score(gr_core: str, ol_core: str) -> float:
         # one -- token_sort_ratio treats one differing digit among many
         # shared tokens as a trivial edit and scores it high regardless.
         return 0.0
-    return float(fuzz.token_sort_ratio(gr_core, ol_core))
+    score = float(fuzz.token_sort_ratio(gr_core, ol_core))
+    if bool(gr_numbers) ^ bool(ol_numbers):
+        # "Dune" vs "Dune 2": only one side carries a standalone installment
+        # number -- fuzzy scoring treats the extra digit as a trivial edit
+        # and rates the pair highly, accepting a false merge (worse than a
+        # miss: a miss still gap-fills with the correct title). Cap at just
+        # below acceptance so the pair can still surface as ambiguous /
+        # fallback_work_key rather than a confident title_author match.
+        score = min(score, TITLE_ACCEPT - 1.0)
+    return score
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,6 +616,19 @@ class TitleAuthorMatch:
     work_key: str | None = None
     score: float | None = None
     margin: float | None = None
+    # 2j-1: the best name-compatible candidate `match_title_author` found
+    # but declined to accept -- only ever set for method="ambiguous" (an
+    # "unmatched" row has zero name-compatible candidates by construction,
+    # see diagnose_fallback_floor.py's module docstring; "title_author"/
+    # "isbn" already have a real `work_key`). Equal to `work_key`/`score`
+    # of the rejected top candidate; consumers (build_ios_en_from_goodreads.py)
+    # decide their own acceptance floor for actually using this as a
+    # stand-in for a bare gap-fill row -- see docs/BOOK_CATALOG.md's 2j-0
+    # measurement for why an unconditional floor-less use of this field
+    # would be a precision regression (mean fallback_score across all
+    # ambiguous rows is ~50/100, not a "close call" in most cases).
+    fallback_work_key: str | None = None
+    fallback_score: float | None = None
 
 
 def match_title_author(title: str, author: str, index: TitleAuthorBlockIndex) -> TitleAuthorMatch:
@@ -648,7 +670,13 @@ def match_title_author(title: str, author: str, index: TitleAuthorBlockIndex) ->
             score=blended,
             margin=margin,
         )
-    return TitleAuthorMatch(method="ambiguous", score=top_score, margin=margin)
+    return TitleAuthorMatch(
+        method="ambiguous",
+        score=top_score,
+        margin=margin,
+        fallback_work_key=top_candidate.work_key,
+        fallback_score=top_score,
+    )
 
 
 # --- Tuning / validation fold split -----------------------------------------

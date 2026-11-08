@@ -1,11 +1,17 @@
 # Goodreads↔Open Library matcher + popularity-ranking improvement plan
 
+**Superseded by** [`.cursor/plans/gr-first_on-device_catalog_f086fc4a.plan.md`](gr-first_on-device_catalog_f086fc4a.plan.md). Stages 1/2/2b/2h/2i/2j below stay done; still-open items are carried forward as backlog on the new plan, not dropped.
+
 Status: **Stage 1 done. Stage 2 (2a–2f) done. Stage 2b (2b-0/1/2) done. 2h
 done. 2i done. 2g tooling done and re-sampled against 2i output (113
 entries); AI-drafted `suggested_verdict`/`suggested_reasoning` added to
 every entry as a first pass (see the file's own header comment) — human
-confirm/override pass pending. Phase 4/5 not started.**
-Last updated: 2026-09-03.
+confirm/override pass pending. 2j-0/1/3/4/5a-d done, accepted by
+`acceptance_gate.py`, `matched_goodreads.jsonl.gz` regenerated. 2j-2
+(relaxing `names_compatible`) explicitly deferred, not started. `ios_en_shelf.sqlite`
+not yet rebuilt end-to-end against the new fallback mechanism. Phase 4/5
+not started.**
+Last updated: 2026-09-04.
 
 ## Goal (for a technical executive)
 
@@ -395,6 +401,198 @@ reader about what that file is for.
   pipeline treats this file as ground truth until a human fills in the real
   `verdict` field (copying from `suggested_verdict` where it checks out,
   overriding where it doesn't).
+- **2j** — Relax fallback so every popular Goodreads book gets *some*
+  on-device record, and close three small backlog gaps found along the
+  way. Prompted by explicit user request: "one entry with no volume
+  information would be better than no entry" for OCR purposes; collapsing
+  distinct volumes/editions to one row is an acceptable trade for coverage.
+  Split into sub-stages so the risky part (attaching real-but-uncertain OL
+  metadata) is measured before it's built, not after.
+
+  - **2j-4 — branding fix (docs+data hygiene, no matching logic) — ✅ done
+    2026-09-04.** `build_ios_en_from_goodreads.gap_fill_unmatched` prefixed
+    synthetic `workKey`s with `"goodreads-gapfill:"`, leaking the data
+    source name into the shipped on-device SQLite (`AGENTS.md`/user
+    instruction: no "goodreads"/"gr" string in the final on-device catalog).
+    Changed to `GAP_FILL_WORK_KEY_PREFIX = "gapfill:"`. New standing
+    regression tests (`TestNoDataSourceLeakInShipped`) assert the prefix
+    constant and every gap-filled `workKey`/`title`/`author` never contain
+    "goodreads", so a future edit can't reintroduce this silently.
+  - **2j-5a — strip invisible Unicode format characters — ✅ done
+    2026-09-04.** `normalize_for_search`/`normalizeForSearch` now skip
+    Unicode general category "Cf" (zero-width space U+200B, ZWNJ/ZWJ, BOM,
+    etc.) — found via a real Goodreads title, "The \u200bCrown of Gilded
+    Bones", where a stray ZWSP silently broke the match (invisible, not
+    whitespace, not in the existing decorative-punctuation set).
+  - **2j-5b — fold `.` as a separator, matching `/` — ✅ done 2026-09-04.**
+    GR/OL disagree on `.` vs `/` as a date-title separator ("11.22.63" GR
+    vs "11/22/63" OL, 49 editions, confirmed via direct `full.sqlite`
+    lookup) — `/` was already dropped, `.` now joins it. Checked against
+    author-initials ("J.R.R. Tolkien") and abbreviations ("U.S.A.") for
+    regressions — none, both already have a following space or no
+    meaningful separator role.
+  - **2j-5c — fold `&` to "and" — ✅ done 2026-09-04.** GR/OL disagree on
+    `&` vs "and" in the same title in at least one observed pair (Carissa
+    Broadbent, "The Serpent & the Wings of Night" OL / "...and the Wings of
+    Night" GR) — a token substitution (one input character → three output
+    characters), not a single-character fold like 2i's apostrophe case, so
+    it needed its own code path in both `normalize_for_search` and
+    `normalizeForSearch`.
+  - **2j-5d — extend `strip_series_suffix` to free-text annotations — ✅
+    done 2026-09-04.** Previously only matched the `"(Series, #N)"` shape;
+    extended with `_SERIES_SUFFIX_FREE_TEXT_RE` to also strip
+    `"(Book 1)"`/`"(Volume II)"`/`"(Part 3)"`-style annotations with no
+    `#`, reusing the same cardinal/Roman-numeral word list 2h's numeric
+    guard already built.
+  - **Swift verification (2j-4/5a-d) — ✅ done 2026-09-04.** `swift test`'s
+    full suite surfaced one real failure:
+    `Tests/SpineMatchingTests/ParityIntegrationTests.swift`'s
+    cross-language parity check diverged on `"AT&T Vol. 2"` — not a bug in
+    the 2j-5 changes themselves, but a **third**, deliberately-independent
+    Python re-implementation of `normalizeForSearch`
+    (`tools/spine_matching_parity_fixture.py`, used only by this test, kept
+    intentionally separate from `ol_common.py`) that had never been updated
+    for 2i's apostrophe fold or 2j-5b/5c's period/ampersand folds. Fixed by
+    porting the same three rules into that fixture; full suite passes clean
+    after (`SpineMatchingTests` 147/147, `SpineCatalogTests` 39/39). Same
+    "keep normalization ports in sync" pattern as `ol_common.py`
+    ↔ `Normalization.swift`, just a third copy that was missed — worth
+    remembering there are three copies, not two, whenever a normalization
+    rule changes.
+
+  ### 2j-0 — measure the fallback floor before building on it — ✅ done 2026-09-04
+
+  Ran `tools/catalog/diagnose_fallback_floor.py` (new, read-only) against
+  the live `matched_goodreads.jsonl.gz` (60,652 rows, the 2i-era file) to
+  answer: is `match_title_author`'s already-computed-but-discarded top
+  candidate (the thing 2j-1 would expose) actually good enough to attach as
+  real OL metadata, and can a guard-relaxed second pass (2j-2, as
+  originally scoped keeping `names_compatible` strict) recover any
+  meaningful share of `unmatched` rows?
+
+  **Ambiguous rows (n=1,964) — the top candidate is mostly not a real
+  match:** mean top-candidate `title_score` is **49.6/100**; only **2.7%**
+  score ≥80, while **71.1%** score <60. `ambiguous` only requires "below
+  `TITLE_ACCEPT` (85)," not "plausibly the same book" — for most of this
+  bucket, the true state is "no good OL candidate exists at all," not "a
+  close call." **Finding: 2j-1 cannot unconditionally expose every
+  ambiguous top-candidate as a fallback** — that would attach wrong-book OL
+  metadata (cover/edition info that doesn't belong to this title) to ~70%
+  of the ambiguous population, which is exactly the false-merge risk this
+  plan's precision-favoring asymmetry (`acceptance_gate.py`) exists to
+  block. 2j-1 needs a minimum-score floor gating which rows get a
+  `fallback_work_key` vs. fall through to the existing bare gap-fill.
+
+  **Unmatched rows (n=6,275) — three distinct populations, only one of
+  which any planned fix touches:**
+  - **76.3% (4,790) have zero candidates in the block at all** — no
+    title-probe hit whatsoever. Not a `title_score`/`names_compatible`
+    question; either genuinely absent from Open Library or a
+    blocking/probe gap deeper than guard relaxation. Neither 2j-1 nor 2j-2
+    (as scoped) can do anything for these — real Phase-5 territory (query
+    reformulation), or accepted as `no_ol_match`.
+  - **20.7% (1,298) have candidates but none pass `names_compatible`** — a
+    name-format/transliteration gate failure, not a title problem. Of
+    these, the single best *incompatible* candidate's `title_score`: 110
+    score 95–100(!), 2 score 90–95, 14 score 80–90 — **126 rows (2% of all
+    unmatched) have a near-perfect title match blocked purely by the
+    author gate.** These are very likely real matches (transliterated
+    author names, "Last, First" edge cases). **Finding: 2j-2 as originally
+    scoped ("guards disabled but `names_compatible` still strict") cannot
+    recover this population** — the blocker here is `names_compatible`
+    itself, not a `title_core`/`title_score` guard. Confirms and quantifies
+    the "native-script vs. romanized author names" backlog item 2g's
+    draft-verdict pass already flagged qualitatively (Murakami, Bulgakov,
+    Murata).
+  - **3.0% (187) are stale, not a design finding** — already
+    `names_compatible`-passing under the normalization fixes now in code
+    (2j-5a/b/c), just waiting on a full `match_goodreads.py` re-run to
+    materialize on disk. Not double-counted in the two buckets above.
+
+  **Decisions made 2026-09-04 (asked explicitly, not silently chosen):**
+  (1) `fallback_min_score = 80.0` for 2j-1/2j-3's real-OL-work attachment —
+  only the closest calls (2.7% of ambiguous rows), leaving the rest on the
+  existing safe bare gap-fill. (2) 2j-2 (relaxing `names_compatible` for the
+  126-row high-title-score/incompatible-author unmatched bucket) is
+  **deferred** — out of scope for this pass, to be designed as its own
+  stage with dedicated guardrails, not folded into 2j opportunistically.
+  Full report: `/tmp/fallback_floor_2j0.json` (not committed — regenerate
+  with `tools/catalog/diagnose_fallback_floor.py`, read-only, safe to
+  re-run anytime including mid-scrape).
+
+  ### 2j-1 — expose the discarded top candidate — ✅ done 2026-09-04
+
+  `bibliographic_join.TitleAuthorMatch` and `match_goodreads.MatchResult`
+  gained `fallback_work_key`/`fallback_score` fields, populated (only for
+  `method="ambiguous"`) from the same top candidate `match_title_author`
+  already computes and previously discarded. `run()`'s output row persists
+  both plus `fallback_edition_count` (looked up the same way `edition_count`
+  already is). No matching *decision* changed — `unmatched`/`ambiguous`/
+  `title_author`/`isbn` classification is byte-for-byte the same logic, just
+  no longer throwing away data it already had. 6 new unit tests across
+  `test_bibliographic_join.py`/`test_match_goodreads.py`.
+
+  ### 2j-3 — consume the fallback in the on-device build — ✅ done 2026-09-04
+
+  `build_ios_en_from_goodreads.py` gained `attach_fallback_matches` (new
+  step, runs after `prune_to_languages`, before `gap_fill_unmatched`):
+  `ambiguous` rows with `fallback_score >= fallback_min_score` (80.0
+  default, `--fallback-min-score` to override) get `goodreads_signals`
+  attached to the real OL `fallback_work_key` — no new `books` row, the OL
+  row already has correct title/author/editionCount. Two collision guards
+  (both resolved by skipping, never overwriting): a `fallback_work_key`
+  already claimed by a real (`work_key`-confirmed) match elsewhere wins over
+  the lower-confidence guess; two ambiguous rows guessing the same
+  `fallback_work_key` are broken by `ratings_count` descending, loser falls
+  through unchanged. `gap_fill_unmatched` gained `exclude_book_ids` so a
+  fallback-attached book never *also* gets a synthetic row. 12 new unit
+  tests in `test_build_ios_en_from_goodreads.py`.
+
+  New zero-label canary (`eval_canaries.fallback_duplicate_targets`) and a
+  5th residual-sample stratum (`sample_matcher_residual_candidates.py`'s
+  `fallback_attached`) — see docs/BOOK_CATALOG.md's residual-label-set
+  section. 4 + 6 new unit tests respectively.
+
+  **Measured effect** (real data, full re-run of `match_goodreads.py`
+  2026-09-04, commit pending — includes 2j-4/5a-d's normalization fixes;
+  2j-1/2j-3 add fields/consumers only, they don't change any match
+  decision): `match_method` vs. the 2i baseline — `title_author` 14,234 →
+  14,330 (+96), `ambiguous` 1,964 → 1,907 (−57), `unmatched` 6,275 → 6,236
+  (−39); `--eval-isbn-holdout --fold tuning` vs. the persisted 2h baseline
+  (`isbn_holdout_20260903_2h_fold-tuning.json` — no isbn-holdout report was
+  separately persisted for 2i, so this delta is the combined 2i+2j-5
+  effect, both already landed): `identity_recall` 0.8116 → 0.8151,
+  `conflict` 1305 → 1078, `precision` 0.9098 → 0.9256, `false_merges`
+  unchanged at 0. `eval_canaries.py` vs. the 2i baseline:
+  `suspicious_duplicate_targets` unchanged at 8; `gap_fill_candidates`
+  1,668 → 1,721 (+53 — this count doesn't yet know about `fallback_attached`
+  exclusion, so it's an overcount of what a real `build_ios_en_from_goodreads.py`
+  run would actually gap-fill by roughly the `fallback_attached` count
+  below; tracked as a follow-up refinement, not a correctness bug — the real
+  build's own `gap_filled`/`fallback_attached` counts are the authoritative
+  numbers). New canary: `fallback_eligible` 55 (ambiguous rows scoring
+  ≥80), of which `fallback_conflicts_with_real_match` 30 (already claimed by
+  a real match elsewhere — correctly skipped, not attached) and
+  `fallback_duplicate_targets` 0 (no two ambiguous rows collided on the
+  same target this run) — so ~25 books gain real OL metadata instead of a
+  bare placeholder. `eval_popularity_ranking.py --fold all`: `n` 59,302,
+  Spearman 0.8117 (vs. 2b-1's 0.813 — unchanged within noise, expected since
+  `compute_shelf_score` itself wasn't touched), top-1k/10k/50k overlap
+  0.648/0.783/0.938 (all unchanged within noise). `acceptance_gate.py`
+  (isbn-holdout vs. 2h + canaries vs. 2i): **accepted, no override
+  needed.** Full `tools/catalog` suite: 502 tests, same 1 pre-existing
+  unrelated flaky failure. `matched_goodreads.jsonl.gz` regenerated
+  (previous stage-tagged copy kept at `matched_goodreads.2i.jsonl.gz`).
+  New eval baselines persisted under `matcher_eval/*_20260904_2j*.json`.
+
+  **Not yet done:** `build_ios_en_from_goodreads.py` hasn't been re-run
+  end-to-end against the real `full.sqlite` to produce a real
+  `ios_en_shelf.sqlite` with `fallback_attached` rows in it (the mechanism
+  is unit-tested and the canary confirms ~25 real candidates exist in the
+  live data; the actual on-device artifact rebuild is a separate, larger
+  step — same shape as any other `ios_en_shelf` promotion — deliberately
+  left for whenever the next full catalog rebuild happens, not forced here).
+
 - **Phase 4** — bounded (6-iteration) multi-agent tuning loop over the
   *linkage* matcher (Failure Analyst / Rule Proposer / Implementer /
   Evaluator / Judge roles), gated by `acceptance_gate.py`, run against a

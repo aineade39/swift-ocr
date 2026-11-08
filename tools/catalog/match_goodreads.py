@@ -74,6 +74,10 @@ from tools.catalog.bibliographic_join import (  # noqa: E402
     strip_series_suffix,
     title_lookup_keys,
 )
+from tools.catalog.list_show_popularity import (  # noqa: E402
+    LIST_SHOW_FIELDS,
+    zip_list_show_record,
+)
 from tools.catalog.ol_common import normalize_for_search  # noqa: E402
 from tools.paths import catalog_goodreads  # noqa: E402
 
@@ -159,9 +163,10 @@ class GoodreadsBook:
     vote_sum: int = 0
     genres: set[str] = field(default_factory=set)
     isbn13: str | None = None  # only set via an optional book_show merge
+    language: str | None = None  # book_show_api declared language; list_show has none
 
 
-_LIST_SHOW_FIELDS = ("book_urls", "titles", "authors", "rating_texts", "score_texts", "vote_texts")
+_LIST_SHOW_FIELDS = LIST_SHOW_FIELDS
 
 
 class SchemaError(ValueError):
@@ -208,22 +213,13 @@ def validate_list_show_schema(raw_dir: Path) -> None:
 
 def _zip_list_show_record(record: dict) -> Iterator[dict]:
     """One `extract` step on a list_show page yields one page-record of
-    parallel arrays (see sites/_templates/goodreads/profiles/list_show.yaml's
-    header comment for why the harness works this way). Zips defensively:
-    uses the shortest array's length and warns on stderr rather than
-    raising, since a length mismatch here means a markup change worth
-    knowing about, not a reason to abort an otherwise-fine scrape.
+    parallel arrays. The scrape harness emits two anchors per book in
+    ``book_urls`` (cover + title link, same id twice); ``zip_list_show_record``
+    collapses those before zipping. Identity fields set the row count; short
+    rating/score/vote arrays pad with None so a titled book is not dropped
+    because a popularity column was truncated.
     """
-    lengths = {k: len(record.get(k) or []) for k in _LIST_SHOW_FIELDS}
-    n = min(lengths.values()) if lengths else 0
-    if n and len(set(lengths.values())) > 1:
-        print(
-            f"[match_goodreads] WARNING: field length mismatch in a list_show record "
-            f"(lengths={lengths}); truncating to shortest ({n})",
-            file=sys.stderr,
-        )
-    for i in range(n):
-        yield {k: (record.get(k) or [])[i] if i < len(record.get(k) or []) else None for k in _LIST_SHOW_FIELDS}
+    return zip_list_show_record(record, fields=_LIST_SHOW_FIELDS, warn_prefix="[match_goodreads] WARNING:")
 
 
 def parse_list_show_file(path: Path, genre: str) -> Iterator[GoodreadsBook]:
@@ -462,6 +458,38 @@ def load_book_show_api_isbns(path: Path | None) -> dict[int, str]:
     return out
 
 
+def load_book_show_api_languages(path: Path | None) -> dict[int, str]:
+    """Optional merge: `{legacy_id: language}` from a `book_show_api` JSONL.
+
+    Persisted onto every matched output row so the on-device build can
+    language-gate Goodreads rows (including gap-fill) using Goodreads' own
+    declared language, not Open Library's per-work column. Returns {} if
+    missing/None. Empty/whitespace `language` values are skipped (treated
+    as unknown downstream). Last record for a `legacy_id` wins, same as
+    `load_book_show_api_isbns`.
+    """
+    if not path or not path.exists():
+        return {}
+    out: dict[int, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        book_id = record.get("legacy_id")
+        language = record.get("language")
+        if book_id is None or not isinstance(language, str) or not language.strip():
+            continue
+        try:
+            out[int(book_id)] = language.strip()
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def load_book_show_api_books(path: Path | None) -> dict[int, GoodreadsBook]:
     """Full `GoodreadsBook` rows straight from a `book_show_api` batch JSONL --
     for the population no list_show scrape ever surfaces at all: a book_id
@@ -604,6 +632,12 @@ class MatchResult:
     work_key: str | None = None
     score: float | None = None
     margin: float | None = None
+    # 2j-1: passthrough of TitleAuthorMatch's discarded top candidate for
+    # "ambiguous" rows -- see that dataclass's doc comment. Never set for
+    # "isbn"/"title_author" (already have a real work_key) or "unmatched"
+    # (no name-compatible candidate exists at all).
+    fallback_work_key: str | None = None
+    fallback_score: float | None = None
 
 
 def _score_candidate(title_norm: str, author_norm: str, candidate: OLCandidate) -> float:
@@ -638,6 +672,8 @@ def match_book(
         work_key=ta.work_key,
         score=ta.score,
         margin=ta.margin,
+        fallback_work_key=ta.fallback_work_key,
+        fallback_score=ta.fallback_score,
     )
 
 
@@ -765,6 +801,21 @@ def _attach_isbns(
             books[book_id].isbn13 = isbn13
 
 
+def _attach_languages(
+    books: dict[int, GoodreadsBook],
+    *,
+    book_show_api_path: Path | None,
+) -> None:
+    """Stage B: join book_show_api's declared language onto every in-memory
+    book that has one. Independent of the ISBN overlay -- a book can have
+    a language and no ISBN, or the reverse. Not sourced from the older
+    `book_show` HTML scrape; the language gate is book_show_api only.
+    """
+    for book_id, language in load_book_show_api_languages(book_show_api_path).items():
+        if book_id in books:
+            books[book_id].language = language
+
+
 def run(
     raw_dir: Path,
     ol_db_path: Path,
@@ -819,6 +870,9 @@ def run(
 
     if use_isbn:
         _attach_isbns(books, book_show_dir=book_show_dir, book_show_api_path=book_show_api_path)
+    # Language is independent of the ISBN overlay -- attach whenever the
+    # book_show_api file is present, including --skip-isbn runs.
+    _attach_languages(books, book_show_api_path=book_show_api_path)
 
     conn = sqlite3.connect(f"file:{ol_db_path}?mode=ro", uri=True)
     try:
@@ -853,6 +907,9 @@ def run(
                 print(f"[match_goodreads] scored {i}/{len(books)}", flush=True)
             counts[result.method] += 1
             edition_count = edition_count_by_work.get(result.work_key, 0) if result.work_key else 0
+            fallback_edition_count = (
+                edition_count_by_work.get(result.fallback_work_key, 0) if result.fallback_work_key else 0
+            )
             out_row = {
                 "goodreads_book_id": book.book_id,
                 "title": book.title,
@@ -867,7 +924,22 @@ def run(
                 "work_key": result.work_key,
                 "match_score": result.score,
                 "match_margin": result.margin,
+                # 2j-1: the candidate match_title_author found but declined
+                # to accept for "ambiguous" rows only (null otherwise) --
+                # see bibliographic_join.TitleAuthorMatch's doc comment.
+                # Consumers apply their own acceptance floor; see the 2j-0
+                # measurement in docs/BOOK_CATALOG.md for why this field is
+                # unsafe to use unconditionally (mean score ~50/100).
+                "fallback_work_key": result.fallback_work_key,
+                "fallback_score": result.fallback_score,
+                "fallback_edition_count": fallback_edition_count,
                 "isbn13": book.isbn13,
+                # Stage B: Goodreads-declared language from book_show_api
+                # (English-language name, e.g. "English"). Null when the
+                # scrape has no language for this book_id. Downstream
+                # language-gate in build_ios_en_from_goodreads.py treats
+                # null as unknown-and-excluded.
+                "language": book.language,
                 # Persisted so a shelf-score reweight sweep (see
                 # docs/BOOK_CATALOG.md's "Rebalancing compute_shelf_score")
                 # can recompute shelf_score straight from this JSONL, with

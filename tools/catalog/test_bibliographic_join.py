@@ -20,6 +20,7 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
 from tools.catalog.bibliographic_join import (  # noqa: E402
+    TITLE_ACCEPT,
     AdversarialPair,
     OLCandidate,
     ResidualLabel,
@@ -172,6 +173,23 @@ class TestTitleNormalization(unittest.TestCase):
             title_score("chronicles of amber volume i", "chronicles of amber volume ii"),
             0.0,
         )
+
+    def test_title_score_caps_asymmetric_one_sided_number(self) -> None:
+        """One side names a specific installment; the other doesn't."""
+        cap = TITLE_ACCEPT - 1.0
+        # Number on GR side only (fuzzy score ~92 without the cap).
+        self.assertEqual(title_score("ghostbusters 2", "ghostbusters"), cap)
+        # Number on OL side only.
+        self.assertEqual(title_score("ghostbusters", "ghostbusters 2"), cap)
+        # Both numbered and disjoint: unchanged hard reject.
+        self.assertEqual(title_score("ghostbusters 2", "ghostbusters 3"), 0.0)
+        # Both numbered and equal: unchanged high accept.
+        self.assertGreater(title_score("ghostbusters 2", "ghostbusters 2"), TITLE_ACCEPT)
+        # Year-word identity must still win before the asymmetric branch.
+        self.assertEqual(title_score("1984", "nineteen eighty four"), 100.0)
+        # Weak unrelated pair: cap is a ceiling, not a floor.
+        low = title_score("quantum physics primer", "cooking for beginners 2")
+        self.assertLess(low, cap)
 
     def test_year_title_identity(self) -> None:
         self.assertEqual(number_to_words(1984), "nineteen eighty four")
@@ -332,6 +350,30 @@ class TestMatchTitleAuthor(unittest.TestCase):
         )
         result = match_title_author("Fantastic Beasts and Where to Find Them", "Newt Scamander", index)
         self.assertEqual(result.method, "unmatched")
+        # 2j-1: unmatched rows never get a fallback -- names_compatible
+        # already rejected every candidate in this block, so there is
+        # nothing left to expose (see diagnose_fallback_floor.py's module
+        # docstring for the full argument).
+        self.assertIsNone(result.fallback_work_key)
+        self.assertIsNone(result.fallback_score)
+
+    def test_ambiguous_exposes_fallback_work_key_and_score(self) -> None:
+        # 2j-1: an ambiguous result must retain the top candidate it
+        # otherwise discards, so a consumer can decide (against its own
+        # acceptance floor) whether to use it as a stand-in for a bare
+        # gap-fill row instead of throwing it away entirely.
+        index = TitleAuthorBlockIndex(
+            [
+                _cand("/works/A", "The Lord of the Rings", "Tolkien", 1),
+                _cand("/works/B", "The Lord of the Rings Companion", "Tolkien", 1),
+            ]
+        )
+        result = match_title_author("The Lord of the Rings Guide", "Tolkien", index)
+        self.assertEqual(result.method, "ambiguous")
+        self.assertIsNone(result.work_key)  # never accepted as the real match
+        self.assertIsNotNone(result.fallback_work_key)
+        self.assertIn(result.fallback_work_key, {"/works/A", "/works/B"})
+        self.assertEqual(result.fallback_score, result.score)  # same top candidate, same score
 
 
 class TestIsbnHoldoutEval(unittest.TestCase):

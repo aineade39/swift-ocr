@@ -18,6 +18,7 @@ from tools.catalog.ol_common import normalize_for_search  # noqa: E402
 from tools.catalog.sample_matcher_residual_candidates import (  # noqa: E402
     build_residual_candidates,
     load_ol_rows_by_work_key,
+    sample_fallback_attached,
     sample_low_margin_title_author,
     sample_unmatched_or_ambiguous,
     top_scored_candidate,
@@ -146,6 +147,16 @@ class TestSamplers(unittest.TestCase):
         sampled = sample_low_margin_title_author(rows, per_stratum=10)
         self.assertEqual([r["goodreads_book_id"] for r in sampled], [3, 1])
 
+    def test_sample_fallback_attached_respects_floor_and_sorts_by_ratings_desc(self) -> None:
+        rows = [
+            _row(1, "A", "X", ratings_count=1_000, method="ambiguous", fallback_work_key="/works/A", fallback_score=90.0),
+            _row(2, "B", "Y", ratings_count=5_000, method="ambiguous", fallback_work_key="/works/B", fallback_score=95.0),
+            _row(3, "C", "Z", ratings_count=9_000, method="ambiguous", fallback_work_key="/works/C", fallback_score=60.0),  # below floor
+            _row(4, "D", "W", ratings_count=9_000, method="title_author", fallback_work_key="/works/D", fallback_score=99.0),  # wrong method
+        ]
+        sampled = sample_fallback_attached(rows, min_score=80.0, per_stratum=10)
+        self.assertEqual([r["goodreads_book_id"] for r in sampled], [2, 1])
+
 
 class TestTopScoredCandidate(unittest.TestCase):
     def test_finds_best_name_compatible_candidate(self) -> None:
@@ -184,7 +195,7 @@ class TestLoadOlRowsByWorkKey(unittest.TestCase):
 
 
 class TestBuildResidualCandidates(unittest.TestCase):
-    def test_covers_all_four_strata_with_no_verdicts_set(self) -> None:
+    def test_covers_all_five_strata_with_no_verdicts_set(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "full.sqlite"
             _make_ol_db(
@@ -193,6 +204,7 @@ class TestBuildResidualCandidates(unittest.TestCase):
                     ("/works/HP5", "Harry Potter and the Order of the Phoenix", "J. K. Rowling", 300),
                     ("/works/DUPE", "Fahrenheit 451", "Ray Bradbury", 261),
                     ("/works/LOWM", "The Chronicles of Amber Volume I", "Roger Zelazny", 1),
+                    ("/works/FB", "The Fallback Book", "Some Author", 12),
                 ],
             )
             rows = [
@@ -218,6 +230,21 @@ class TestBuildResidualCandidates(unittest.TestCase):
                 # via title_author, with a title/author mismatch.
                 _row(4, "Fahrenheit 451", "Ray Bradbury", ratings_count=2_900_000, method="title_author", work_key="/works/DUPE"),
                 _row(5, "Farenheit 451", "Ray Bradbury", ratings_count=100, method="title_author", work_key="/works/DUPE"),
+                # fallback_attached: ambiguous with a high fallback_score.
+                # ratings_count deliberately kept below min_ratings_count so
+                # this row doesn't also land in ambiguous_popular -- that
+                # stratum has its own ratings_count floor, fallback_attached
+                # doesn't (attach_fallback_matches gates on fallback_score
+                # alone, not popularity).
+                _row(
+                    6,
+                    "The Fallback Book Sequel",
+                    "Some Author",
+                    ratings_count=500,
+                    method="ambiguous",
+                    fallback_work_key="/works/FB",
+                    fallback_score=88.0,
+                ),
             ]
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             try:
@@ -242,6 +269,12 @@ class TestBuildResidualCandidates(unittest.TestCase):
         self.assertEqual({e["goodreads_book_id"] for e in by_reason["suspicious_duplicate"]}, {4, 5})
         for e in by_reason["suspicious_duplicate"]:
             self.assertEqual(e["candidate_work_key"], "/works/DUPE")
+
+        self.assertEqual(len(by_reason["fallback_attached"]), 1)
+        fallback_entry = by_reason["fallback_attached"][0]
+        self.assertEqual(fallback_entry["candidate_work_key"], "/works/FB")
+        self.assertEqual(fallback_entry["candidate_title"], "The Fallback Book")
+        self.assertEqual(fallback_entry["match_score"], 88.0)
 
         # No entry is pre-verdicted -- that is the one part a human must do.
         for e in entries:

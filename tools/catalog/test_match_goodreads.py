@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 _REPO = Path(__file__).resolve().parents[2]
 if str(_REPO) not in sys.path:
@@ -40,6 +41,7 @@ from tools.catalog.match_goodreads import (  # noqa: E402
     git_head_sha,
     load_book_show_api_books,
     load_book_show_api_isbns,
+    load_book_show_api_languages,
     load_book_show_isbns,
     load_ol_candidates,
     load_ol_isbn_index,
@@ -47,6 +49,7 @@ from tools.catalog.match_goodreads import (  # noqa: E402
     main,
     match_book,
     matcher_eval_default_path,
+    MatchResult,
     parse_book_id,
     parse_book_show_next_data,
     parse_list_show_file,
@@ -153,11 +156,37 @@ class TestParseListShowFile(unittest.TestCase):
         self.assertEqual(books[0].vote_sum, 430)
         self.assertEqual(books[0].genres, {"fantasy"})
 
-    def test_mismatched_array_lengths_truncates_to_shortest(self) -> None:
+    def test_two_anchor_book_urls_pair_titles_correctly(self) -> None:
+        record = {
+            "book_urls": [
+                "/book/show/11588.The_Shining",
+                "/book/show/11588.The_Shining",
+                "/book/show/830502.It",
+                "/book/show/830502.It",
+            ],
+            "titles": ["The Shining (The Shining, #1)", "It"],
+            "authors": ["Stephen King", "Stephen King"],
+            "rating_texts": ["4.20 avg rating — 100 ratings", "4.50 avg rating — 200 ratings"],
+            "score_texts": ["score: 1", "score: 2"],
+            "vote_texts": ["1 people voted", "2 people voted"],
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "135.jsonl"
+            path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            books = list(parse_list_show_file(path, "horror"))
+        self.assertEqual(len(books), 2)
+        self.assertEqual(books[0].book_id, 11588)
+        self.assertEqual(books[0].title, "The Shining (The Shining, #1)")
+        self.assertEqual(books[0].ratings_count, 100)
+        self.assertEqual(books[1].book_id, 830502)
+        self.assertEqual(books[1].title, "It")
+        self.assertEqual(books[1].ratings_count, 200)
+
+    def test_mismatched_identity_lengths_keeps_aligned_rows(self) -> None:
         record = {
             "book_urls": ["/book/show/1.A", "/book/show/2.B"],
             "titles": ["A", "B"],
-            "authors": ["Author A"],  # short by one
+            "authors": ["Author A"],  # short by one — no title/author pair for book 2
             "rating_texts": ["4.0 avg rating — 1 ratings", "4.0 avg rating — 1 ratings"],
             "score_texts": ["score: 1", "score: 1"],
             "vote_texts": ["1 people voted", "1 people voted"],
@@ -166,7 +195,25 @@ class TestParseListShowFile(unittest.TestCase):
             path = Path(d) / "1.jsonl"
             path.write_text(json.dumps(record) + "\n", encoding="utf-8")
             books = list(parse_list_show_file(path, ""))
-        self.assertEqual(len(books), 1, "should truncate to the shortest array's length, not crash")
+        self.assertEqual(len(books), 1, "missing author drops that identity row, not the file")
+
+    def test_short_signal_arrays_do_not_drop_titled_books(self) -> None:
+        record = {
+            "book_urls": ["/book/show/1.A", "/book/show/2.B"],
+            "titles": ["A", "B"],
+            "authors": ["Author A", "Author B"],
+            "rating_texts": ["4.0 avg rating — 10 ratings"],  # short
+            "score_texts": ["score: 1"],
+            "vote_texts": ["1 people voted"],
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "1.jsonl"
+            path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            books = list(parse_list_show_file(path, ""))
+        self.assertEqual([b.book_id for b in books], [1, 2])
+        self.assertEqual(books[0].ratings_count, 10)
+        self.assertIsNone(books[1].ratings_count)
+        self.assertEqual(books[1].list_score_sum, 0)
 
     def test_skips_rows_missing_required_fields(self) -> None:
         record = {
@@ -390,6 +437,39 @@ class TestLoadBookShowApiIsbns(unittest.TestCase):
             self.assertEqual(load_book_show_api_isbns(path), {33: "AAA"})
 
 
+class TestLoadBookShowApiLanguages(unittest.TestCase):
+    def test_reads_declared_language_by_legacy_id(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "book_show_api.jsonl"
+            path.write_text(
+                json.dumps({"legacy_id": 33, "isbn13": "9780618640157", "language": "English"}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(load_book_show_api_languages(path), {33: "English"})
+
+    def test_skips_empty_and_non_string_language(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "book_show_api.jsonl"
+            with path.open("w", encoding="utf-8") as f:
+                f.write(json.dumps({"legacy_id": 1, "language": "  "}) + "\n")
+                f.write(json.dumps({"legacy_id": 2, "language": None}) + "\n")
+                f.write(json.dumps({"legacy_id": 3, "language": 12}) + "\n")
+                f.write(json.dumps({"legacy_id": 4, "language": "French"}) + "\n")
+            self.assertEqual(load_book_show_api_languages(path), {4: "French"})
+
+    def test_missing_path_returns_empty(self) -> None:
+        self.assertEqual(load_book_show_api_languages(None), {})
+        self.assertEqual(load_book_show_api_languages(Path("/nonexistent.jsonl")), {})
+
+    def test_last_record_for_a_legacy_id_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "book_show_api.jsonl"
+            with path.open("w", encoding="utf-8") as f:
+                f.write(json.dumps({"legacy_id": 33, "language": "English"}) + "\n")
+                f.write(json.dumps({"legacy_id": 33, "language": "French"}) + "\n")
+            self.assertEqual(load_book_show_api_languages(path), {33: "French"})
+
+
 def _api_record(**overrides: object) -> dict:
     record = {
         "legacy_id": 2,
@@ -582,6 +662,11 @@ class TestMatching(unittest.TestCase):
         self.assertIn(result.method, ("ambiguous", "title_author"))
         if result.method == "ambiguous":
             self.assertIsNone(result.work_key)
+            # 2j-1: MatchResult must pass through TitleAuthorMatch's
+            # fallback_work_key/fallback_score unchanged, not just the
+            # accepted (null, for ambiguous) work_key/score.
+            self.assertIsNotNone(result.fallback_work_key)
+            self.assertEqual(result.fallback_score, result.score)
 
     def test_dedupes_by_work_key_before_margin_test(self) -> None:
         # Two rows sharing a workKey (e.g. two editions) must not count as
@@ -762,10 +847,116 @@ class TestRunEndToEnd(unittest.TestCase):
         self.assertEqual(rows[0]["genres"], ["fantasy"])
         self.assertIsNotNone(rows[0]["shelf_score"])
         self.assertEqual(rows[0]["edition_count"], 500)  # persisted for a reweight sweep -- see 2b-1
+        self.assertIsNone(rows[0]["language"], "no book_show_api file -> language stays null")
         self.assertEqual(
             genre_tags,
             {"fantasy": {"short_label": "Fantasy", "list_title": "Best Fantasy Books", "slug": "Best_Fantasy_Books", "list_id": 367}},
         )
+
+    def test_run_persists_language_from_book_show_api(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            raw_dir = tmp / "raw"
+            raw_dir.mkdir()
+            record = {
+                "book_urls": ["/book/show/33.The_Lord_of_the_Rings"],
+                "titles": ["The Lord of the Rings"],
+                "authors": ["J.R.R. Tolkien"],
+                "rating_texts": ["4.55 avg rating — 745,415 ratings"],
+                "score_texts": ["score: 42,463"],
+                "vote_texts": ["430 people voted"],
+            }
+            (raw_dir / "367.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+            db_path = tmp / "full.sqlite"
+            _make_ol_db(db_path, [("/works/OL1W", "The Lord of the Rings", "J. R. R. Tolkien", 500)])
+
+            seed_lists_path = tmp / "seed.yaml"
+            seed_lists_path.write_text(
+                "lists:\n  - list_id: 367\n    slug: Best_Fantasy_Books\n    genre: fantasy\n", encoding="utf-8"
+            )
+
+            book_show_api_path = tmp / "book_show_api.jsonl"
+            book_show_api_path.write_text(
+                json.dumps({"legacy_id": 33, "isbn13": "9780000000000", "language": "English"}) + "\n",
+                encoding="utf-8",
+            )
+
+            out_path = tmp / "matched.jsonl.gz"
+            run(
+                raw_dir,
+                db_path,
+                out_path,
+                seed_lists_path=seed_lists_path,
+                book_show_api_path=book_show_api_path,
+                use_isbn=False,
+            )
+            with gzip.open(out_path, "rt", encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["language"], "English")
+
+    def test_run_persists_fallback_fields_for_ambiguous_row(self) -> None:
+        # 2j-1: run()'s output row must carry the ambiguous top candidate
+        # match_title_author computed but declined to accept, so a
+        # downstream consumer (build_ios_en_from_goodreads.py) can apply
+        # its own acceptance floor instead of losing the candidate entirely.
+        # match_book's own ambiguous-vs-identity fork is exercised at the
+        # bibliographic_join/match_book unit level (see
+        # test_ambiguous_exposes_fallback_work_key_and_score and
+        # test_ambiguous_when_two_same_author_titles_score_similarly) --
+        # engineering an "ambiguous" outcome through run()'s exact-title SQL
+        # probe (load_ol_candidates_for_titles's WHERE titleNormalized IN
+        # (...)) on top of that would need two OL rows whose titleNormalized
+        # both exactly equal a title_lookup_keys() variant of the *same* GR
+        # title while still failing titles_identity -- not a realistic
+        # fixture. This test instead pins match_book's return value directly,
+        # so it exercises exactly the new code here (out_row construction +
+        # fallback_edition_count lookup), not a re-test of match_book itself.
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            raw_dir = tmp / "raw"
+            raw_dir.mkdir()
+            # Title/author match OL row A exactly so the real title-probe SQL
+            # step (unmocked) populates edition_count_by_work for it -- only
+            # match_book's decision is faked, not the candidate retrieval
+            # fallback_edition_count is looked up from.
+            record = {
+                "book_urls": ["/book/show/33.The_Lord_of_the_Rings"],
+                "titles": ["The Lord of the Rings"],
+                "authors": ["Tolkien"],
+                "rating_texts": ["4.55 avg rating — 745,415 ratings"],
+                "score_texts": ["score: 42,463"],
+                "vote_texts": ["430 people voted"],
+            }
+            (raw_dir / "367.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+            db_path = tmp / "full.sqlite"
+            _make_ol_db(db_path, [("/works/A", "The Lord of the Rings", "Tolkien", 7)])
+
+            seed_lists_path = tmp / "seed.yaml"
+            seed_lists_path.write_text(
+                "lists:\n  - list_id: 367\n    slug: Best_Fantasy_Books\n    genre: fantasy\n", encoding="utf-8"
+            )
+
+            out_path = tmp / "matched.jsonl.gz"
+            fake_result = MatchResult(
+                book_id=33, method="ambiguous", work_key=None, score=55.0, margin=3.0,
+                fallback_work_key="/works/A", fallback_score=55.0,
+            )
+            with mock.patch("tools.catalog.match_goodreads.match_book", return_value=fake_result):
+                counts = run(raw_dir, db_path, out_path, seed_lists_path=seed_lists_path)
+            self.assertEqual(counts.get("ambiguous"), 1)
+            with gzip.open(out_path, "rt", encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f]
+
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["match_method"], "ambiguous")
+        self.assertIsNone(row["work_key"])
+        self.assertEqual(row["fallback_work_key"], "/works/A")
+        self.assertEqual(row["fallback_score"], 55.0)
+        self.assertEqual(row["fallback_edition_count"], 7)  # looked up from edition_count_by_work, not the fake result
 
     def test_run_respects_explicit_genre_tags_out_path(self) -> None:
         with tempfile.TemporaryDirectory() as d:
